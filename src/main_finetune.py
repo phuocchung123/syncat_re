@@ -5,6 +5,7 @@ from prepare_data import prepare_data, SPLIT_STRATEGIES
 from finetune import finetune
 from model import (
     ATTENTION_TARGETS,
+    ENCODERS,
     HEADS,
     REACTANT_POOLINGS,
     REACTANT_TOKENS,
@@ -48,7 +49,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="DataLoader worker processes (0 loads batches in the main process)",
     )
     parser.add_argument(
-        "--layer", type=int, default=3, help="number of GNN (GIN) layers"
+        "--encoder",
+        type=str,
+        default="gine",
+        choices=list(ENCODERS),
+        help="shared molecular graph encoder: GINE (default) or directed-bond D-MPNN",
+    )
+    parser.add_argument(
+        "--layer", type=int, default=3, help="number of molecular message-passing layers"
     )
     parser.add_argument(
         "--attention_layer",
@@ -206,7 +214,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # split ratios: test = test_ratio of the data, valid = valid_ratio of the rest
     parser.add_argument("--test_ratio", type=float, default=0.3)
-    parser.add_argument("--valid_ratio", type=float, default=0.1)
+    parser.add_argument(
+        "--valid_ratio",
+        type=float,
+        default=0.1,
+        help="fraction of the original training pool reserved for internal validation "
+        "during preparation (default: 10%% of 70%%, giving 63/7/30 train/valid/test); "
+        "training reuses the prepared valid.npz",
+    )
     parser.add_argument(
         "--split_strategy",
         type=str,

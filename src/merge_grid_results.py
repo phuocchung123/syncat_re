@@ -2,16 +2,14 @@
 Merges the per-split CSV files of the step-1 grid jobs into one table.
 
 Each parallel job writes its own ``approach1_per_split.csv``. This script
-concatenates them, fails on duplicated ``(dataset, split, cell)`` rows (which
+concatenates them, fails on duplicated ``(dataset, split, encoder, cell)`` rows (which
 would mean the same run was written twice), writes ``step1_per_split.csv`` and
 builds ``step1_summary.csv`` with the grid's `summarize_grid`.
 
 Usage (from src/):
-    python merge_grid_results.py ../logs/step1_bh_g1_8/approach1_per_split.csv \
-        ../logs/step1_bh_g9_16/approach1_per_split.csv \
-        ../logs/step1_suzuki_g1_8/approach1_per_split.csv \
-        ../logs/step1_suzuki_g9_16/approach1_per_split.csv \
-        --output_dir ../logs/step1/
+    python merge_grid_results.py ../logs/selected3_validation_bh/approach1_per_split.csv \
+        ../logs/selected3_validation_suzuki/approach1_per_split.csv \
+        --output_dir ../logs/selected3_validation/
 """
 
 import argparse
@@ -21,7 +19,7 @@ import pandas as pd
 
 from run_approach1_grid import summarize_grid
 
-KEY_COLUMNS = ["dataset", "split", "cell"]
+KEY_COLUMNS = ["dataset", "split", "encoder", "cell"]
 
 
 def merge(inputs):
@@ -41,11 +39,16 @@ def merge(inputs):
     Raises
     ------
     ValueError
-        If a ``(dataset, split, cell)`` row appears more than once.
+        If a ``(dataset, split, encoder, cell)`` row appears more than once.
     """
     frames = []
     for path in inputs:
         frame = pd.read_csv(path)
+        # Files produced before encoder selection used GINE exclusively.
+        if "encoder" not in frame.columns:
+            frame["encoder"] = "gine"
+        else:
+            frame["encoder"] = frame["encoder"].fillna("gine")
         missing = [c for c in KEY_COLUMNS if c not in frame.columns]
         if missing:
             raise ValueError("%s is missing columns %s" % (path, missing))
@@ -56,7 +59,7 @@ def merge(inputs):
     if duplicated.any():
         duplicates = merged.loc[duplicated, KEY_COLUMNS].to_dict("records")
         raise ValueError(
-            "duplicated dataset/split/cell rows in the inputs: %s" % duplicates
+            "duplicated dataset/split/encoder/cell rows in the inputs: %s" % duplicates
         )
     return merged
 

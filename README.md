@@ -146,7 +146,7 @@ Results land in `--log_dir` (default `../logs/bh/`):
 
 ### Model options (all datasets)
 
-Each reaction becomes one vector in three steps: every compound is encoded by the shared GINE; `--attention_on` decides which compounds attend to each other; each side is then averaged into a reactant vector `r` and a product vector `p` (attended value vectors where attention applies, plain GINE embeddings where it does not); and `--reaction_combine` turns `r` and `p` into the reaction vector fed to the regressor.
+Each compound is encoded by a shared GINE or D-MPNN. `--attention_on` chooses which compound tokens attend to each other, then `--reactant_pooling` reduces the reactant tokens to a vector `r` while products use a masked mean `p`. Finally, `--reaction_combine` forms the reaction vector fed to the regressor.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -154,112 +154,195 @@ Each reaction becomes one vector in three steps: every compound is encoded by th
 | `--reaction_combine` | `concat` | how `r` and `p` form the reaction vector: `concat` `[r, p]`, `sum`, `sub` (`p - r`), `mul`, `concat_sub` `[r, p, p - r]`, `interaction` `[r, p, \|p - r\|, r * p]` |
 | `--attention_layer` | `1` | stacked self-attention layers (intermediate layers use a residual connection) |
 | `--num_heads` | `1` | attention heads; must divide `--emb_dim` |
-| `--layer` / `--emb_dim` | `3` / `384` | GINE layers and embedding size |
+| `--encoder` | `gine` | molecular encoder: `gine` or `dmpnn` |
+| `--layer` / `--emb_dim` | `3` / `384` | message-passing depth and embedding size |
 | `--dropout`, `--lr`, `--weight_decay` | `0.1`, `1e-3`, `1e-4` | optimization |
 | `--patience` | `0` | early-stopping patience on validation loss (0 disables) |
 | `--track_test_each_epoch` | off | also score the test set each epoch, for monitoring only |
 
-#### Training recipe flags (step 1)
+#### Selected experiments: G10, G6 and G16 with both encoders
 
-Opt-in recipe of reaction_yield_nn (Kwon et al. 2022). Every default reproduces
-the recipe used in the report, so existing commands are unchanged.
+The grid runner and both step-1 Slurm jobs now run **only these three
+configurations**, each with **GINE and D-MPNN**:
 
-| Flag | Default | reaction_yield_nn value |
-| --- | --- | --- |
-| `--shuffle_train` | off | on (reshuffle batches every epoch) |
-| `--target_scaling {none,zscore}` | `none` | `zscore` (training mean/std) |
-| `--loss {huber,mse}` | `huber` | `mse` |
-| `--lr_scheduler {plateau,multistep,none}` | `plateau` | `multistep` |
-| `--lr_milestones` | `400 450` | `400 450` |
-| `--lr_gamma` | `0.1` | `0.1` |
-| `--weight_decay` | `1e-4` | `1e-5` |
-| `--merge_valid_into_train` | off | on (train on the full 70%) |
-| `--checkpoint_select {best_val,last}` | `best_val` | `last` |
-| `--mc_dropout_passes` | `0` | `30` |
-| `--clip_predictions` | off | on (clip to the yield range) |
+| Report ID | Configuration | Reactant tokens | Attention | Reactant pooling | Head |
+| --- | --- | --- | --- | --- | --- |
+| G10 | `comb-reactants-mean-mlp` | individual + unordered pair sums | reactants | masked mean | MLP |
+| G6 | `ind-none-rn-mlp` | individual | none | relation network | MLP |
+| G16 | `comb-none-rn-mlp` | individual + unordered pair sums | none | relation network | MLP |
 
-With `--target_scaling zscore` the loss is computed on standardized labels; every
-logged metric, the parity plot and the returned/CSV predictions stay in the
-original target units. `--merge_valid_into_train` has no validation set, so it
-requires `--checkpoint_select last` and `--lr_scheduler multistep` or `none`.
-The headline test metrics use MC dropout and clipping when enabled; the
-deterministic, unclipped metrics are recorded next to them as `test_*_det`.
-With `--checkpoint_select last`, validation is monitoring only, so a plateau
-scheduler is not stepped and the learning rate stays fixed; use `multistep` or
-`none` for a deliberate schedule.
+This is six models per split: **144 runs** across 10 BH CV splits, four BH
+out-of-sample tests, and 10 Suzuki splits. `--cells selected3` and
+`--encoders gine dmpnn` are the grid defaults. Other historical cells remain
+available through explicit `--cells` arguments.
 
-#### Running step 1
+**Internal validation and epoch selection.** Keep the original external test
+set fixed. Reserve 10% of the original training portion for validation: for a
+70/30 outer split, this gives approximately **63% optimization / 7% internal
+validation / 30% test**, with rounding to whole samples. The existing prepared
+BH and Suzuki `train.npz` and `valid.npz` already implement this split, so they
+can be reused. `--valid_ratio 0.1` controls preparation; changing it does not
+resplit cached NPZ files. Do not pass `--merge_valid_into_train` for this
+experiment.
 
-Light laptop check (tiny slices, four representative cells, two epochs, no BH
-test set):
+After every epoch, compute the loss on internal validation and save the
+checkpoint with the **lowest validation loss** (`--checkpoint_select best_val`).
+Reload that checkpoint for final test evaluation. Test results never select
+the epoch. The Slurm jobs retain the existing 500-epoch budget and MultiStepLR
+schedule; `--patience 0` runs the full budget while still selecting the best
+validation epoch. Use a positive patience to enable early stopping.
+
+| Setting | Selected Slurm experiment |
+| --- | --- |
+| Encoders | `gine dmpnn` |
+| Epochs / batch size | `500` / `128` |
+| Embedding / message-passing depth | `384` / `2` |
+| G10 attention layers / heads | `2` / `16` |
+| Reaction representation | concatenation `[r, p]` |
+| Targets / loss | training-only z-score / MSE |
+| Optimizer | Adam, learning rate `1e-3`, weight decay `1e-5` |
+| Learning-rate schedule | MultiStepLR, milestones `400 450`, gamma `0.1` |
+| Training shuffle / dropout | enabled / `0.1` |
+| Internal validation | 10% of original training; never merged |
+| Checkpoint selection | lowest internal validation loss |
+| Final prediction | 30 MC-dropout passes, clipped to yield range |
+
+The target mean and standard deviation are fitted on the optimization subset
+only. Reported metrics and predictions use original target units. Headline
+test metrics use MC dropout and clipping; `test_*_det` records deterministic,
+unclipped metrics. Checkpoint selection uses deterministic validation loss.
+
+**Quick CPU check** from the repository root (tiny slices, all six models on
+one BH CV split and one Suzuki split):
 
 ```bash
 cd src
-python -W ignore::FutureWarning run_approach1_grid.py --smoke --smoke_profile light \
-    --datasets all --cells report16 --output_dir ../logs/step1_smoke_light/ \
+python run_approach1_grid.py --smoke --smoke_profile light --device -1 \
+    --epochs 2 --output_dir ../logs/selected3_validation_smoke/ \
     --shuffle_train --target_scaling zscore --loss mse \
     --lr_scheduler multistep --lr_milestones 1 --lr_gamma 0.1 \
-    --merge_valid_into_train --checkpoint_select last \
-    --mc_dropout_passes 3 --clip_predictions
+    --checkpoint_select best_val --mc_dropout_passes 3 --clip_predictions
 ```
 
-It runs G1, G6, G10 and G12 on one BH CV split and one Suzuki split, and checks
-the plumbing (merged training set, z-scored loss, last checkpoint, MC dropout,
-clipping, `test_*_det` columns). It takes about 2-5 minutes; pass `--epochs 1`
-for the shortest run.
-
-On the cluster, use one profile per job (the script header lists every mode):
-
-```bash
-MODE=pilot sbatch slurm/grid_step1.sbatch          # 8 runs
-MODE=bh_g1_8 sbatch slurm/grid_step1.sbatch        # 112 runs
-MODE=bh_g9_16 sbatch slurm/grid_step1.sbatch       # 112 runs
-MODE=suzuki_g1_8 sbatch slurm/grid_step1.sbatch    # 80 runs
-MODE=suzuki_g9_16 sbatch slurm/grid_step1.sbatch   # 80 runs
-```
-
-To run **all 384 runs in one submission on one GPU** (sequential, like
-`slurm/grid_all.sbatch`):
+**Full experiment on one GPU**, submitted from the repository root:
 
 ```bash
 sbatch slurm/grid_step1_all.sbatch
 ```
 
-That job runs every cell and split on one GPU and writes
-`../logs/grid_step1_all/`. It needs about 100 GPU-hours, roughly 4–5 days. The
-default wall time is 3 days, so expect one resubmission: the script skips
-successful rows and continues. If your cluster allows a longer wall time, use
-`sbatch --time=5-00:00:00 slurm/grid_step1_all.sbatch`.
+It writes `logs/selected3_validation_all/`. For shorter jobs or separate
+datasets, use these profiles:
 
-Set `DRY_RUN=1` to print the resolved command without using a GPU. Resubmitting
-the same command resumes: successful `(dataset, split, cell)` rows are skipped.
+```bash
+MODE=pilot sbatch slurm/grid_step1.sbatch        # 12 runs, one split per dataset
+MODE=bh sbatch slurm/grid_step1.sbatch           # 84 runs
+MODE=suzuki sbatch slurm/grid_step1.sbatch       # 60 runs
+MODE=smoke_light sbatch slurm/grid_step1.sbatch  # 12 tiny runs
+```
 
-After the jobs finish, merge the four result files and build the figures:
+Use `ENCODERS=gine` or `ENCODERS=dmpnn` to run a single encoder, and give
+parallel submissions separate `OUT` folders. `DRY_RUN=1` prints the resolved
+command before using a GPU. For a single training run with `main_finetune.py`,
+use `--encoder gine` or `--encoder dmpnn`; for the grid use `--encoders`.
+
+Results include `encoder`, `n_train`, `n_valid`, `n_test`, `best_epoch`
+(zero-based), `val_loss`, and train/test metrics in `approach1_per_split.csv`.
+Summary statistics in `approach1_summary.csv` are grouped separately by encoder.
+Checkpoints and histories are stored under
+`runs/<encoder>/<dataset>/<split>/<cell>/`. Resubmitting skips successful runs
+with matching recipe settings; old last-epoch results are retrained. The new
+default output folders keep these experiments separate from previous grids.
+
+To merge the BH and Suzuki jobs:
 
 ```bash
 cd src
-python merge_grid_results.py ../logs/step1_bh_g1_8/approach1_per_split.csv \
-    ../logs/step1_bh_g9_16/approach1_per_split.csv \
-    ../logs/step1_suzuki_g1_8/approach1_per_split.csv \
-    ../logs/step1_suzuki_g9_16/approach1_per_split.csv \
-    --output_dir ../logs/step1/
-python compare_with_report.py \
-    D:/workspace/syncat_folder/20261009_analyse_syncat_/approach1_per_split.csv \
-    --step1_csv ../logs/step1/step1_per_split.csv --output_dir ../logs/step1/
-python plot_step1_results.py \
-    --step1_csv ../logs/step1/step1_per_split.csv \
-    --report_csv D:/workspace/syncat_folder/20261009_analyse_syncat_/approach1_per_split.csv \
-    --output_dir ../logs/step1/figures/
+python merge_grid_results.py \
+    ../logs/selected3_validation_bh/approach1_per_split.csv \
+    ../logs/selected3_validation_suzuki/approach1_per_split.csv \
+    --output_dir ../logs/selected3_validation/
 ```
 
-The figures are leaderboards per dataset (green = better than the report,
-orange = worse), a report-vs-step-1 scatter, a train/test gap chart, a win/loss
-heatmap, and a best-cell-versus-literature chart. Yield-BERT (BH 0.95,
-Suzuki 0.81) and DRFP + gradient boosting (BH 0.95, Suzuki 0.85) appear as
-dashed literature reference lines and as bars in the literature chart; those
-values come from other splits, so treat them as context rather than a
-like-for-like comparison. Pass `--baselines_csv` to replace them with your own
-measurements.
+Legacy report comparison/plotting scripts expect one encoder per input table;
+filter mixed-encoder results before using those scripts.
+
+#### Model architecture for the selected configurations
+
+Each run uses one molecular encoder with shared weights across every reactant
+and product. Reagents on the left of `>>` are included as reactants. Padding
+molecules and pairs containing padding are masked throughout.
+
+```mermaid
+flowchart TD
+    RXN["Reaction SMILES: reactants >> products"] --> GRAPHS["RDKit atom and bond features"]
+    GRAPHS --> ENC["Shared molecular encoder: GINE or D-MPNN"]
+    ENC --> R["Reactant molecule embeddings: h1 ... hn"]
+    ENC --> P["Product molecule embeddings"]
+    R --> C["comb: individual embeddings plus hi + hj for i < j"]
+    R --> I["ind: individual embeddings"]
+    C --> A["G10: masked reactant self-attention"]
+    A --> MEAN["G10: masked mean"]
+    I --> RN6["G6: relation-network pooling"]
+    C --> RN16["G16: relation-network pooling"]
+    MEAN --> RV["Reactant vector r: d dimensions"]
+    RN6 --> RV
+    RN16 --> RV
+    P --> PM["Masked product mean: p, d dimensions"]
+    RV --> CONCAT["Concatenate r and p: 2d dimensions"]
+    PM --> CONCAT
+    CONCAT --> HEAD["MLP: Linear 2d to d, ReLU, dropout, Linear d to 1"]
+    HEAD --> Y["Predicted yield; inverse z-score for evaluation"]
+```
+
+The three branches illustrate three separate configurations; each trained model
+uses one branch. Products use the masked mean without molecule-level attention
+in all three configurations. With `d = 384`, the reaction vector has 768 features.
+
+The molecular encoders differ in where messages live:
+
+```mermaid
+flowchart LR
+    F["Atom and bond features"] --> GN["GINE: project atom and bond features"]
+    GN --> GC["GINEConv layers with dropout"]
+    GC --> GS["Sum atom states per molecule"]
+    F --> DI["D-MPNN: initialize directed bond u to v from atom u and bond uv"]
+    DI --> DU["Directed bond updates: sum incoming bonds to u, excluding v to u"]
+    DU --> DA["Atom readout: atom features plus incoming final bond states"]
+    DA --> DS["Sum atom states per molecule"]
+    GS --> E["Molecule embedding: d dimensions"]
+    DS --> E
+```
+
+D-MPNN uses an initial directed-bond projection followed by `layer - 1` shared
+message updates with a connection to the initial bond state. Atom readout uses
+ReLU and dropout. GINE uses `layer` GINEConv blocks. Both return the same size
+molecule vector and use the same reaction-level architecture above.
+
+For RN pooling, each token contributes a learned main effect, and every
+unordered pair contributes a learned symmetric interaction:
+
+```text
+r = LayerNorm(sum_i phi(x_i) + sum_{i<j} g([x_i + x_j, x_i * x_j]))
+```
+
+Here `phi` and `g` are two-layer MLPs with ReLU and dropout; sums include only
+valid tokens/pairs. G6 applies RN to individual molecules; G16 applies it to the
+expanded set of individual and pair-sum tokens.
+
+```mermaid
+flowchart LR
+    DATA["Dataset"] --> OUTER["Original outer split"]
+    OUTER --> TRAIN70["Original training portion: 70%"]
+    OUTER --> TEST["Fixed test set: 30%"]
+    TRAIN70 --> OPT["Optimization: 90% of training = 63% overall"]
+    TRAIN70 --> VAL["Internal validation: 10% of training = 7% overall"]
+    OPT --> EPOCH["Update weights each epoch"]
+    EPOCH --> VLOSS["Compute internal validation loss"]
+    VAL --> VLOSS
+    VLOSS --> BEST["Save checkpoint with lowest validation loss"]
+    BEST --> FINAL["Reload selected epoch and evaluate test set"]
+    TEST --> FINAL
+```
 
 **`--attention_on`**
 
@@ -269,7 +352,7 @@ measurements.
 | `products` | everything right of `>>`, reactants untouched | |
 | `both` | each side separately, sharing the same attention weights | a product never sees a reactant |
 | `all` | every compound of the reaction in one shared attention | a reactant can attend to a product; the two sides are told apart only by being averaged separately |
-| `none` | nothing; both sides are plain means of the GINE embeddings | drops ~1.2M parameters — the ablation baseline for "does attention help?" |
+| `none` | no molecule-level attention | reactants use the chosen pooling; products use a masked mean |
 
 Reactions in these datasets usually have a single product, and self-attention over one compound reduces to a linear projection of its embedding, so `products` and `both` mostly add capacity rather than interaction between compounds.
 

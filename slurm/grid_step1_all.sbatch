@@ -13,10 +13,11 @@
 #SBATCH --output=slurm/logs/syncat-step1-all-%j.out
 #SBATCH --error=slurm/logs/syncat-step1-all-%j.err
 
-# Run the COMPLETE step-1 grid (384 runs) sequentially on ONE GPU, like
-# slurm/grid_all.sbatch.
+# Run the selected validation grid (144 runs) sequentially on ONE GPU.
 #
-#   16 cells x (10 BH CV splits + 4 BH Tests + 10 Suzuki splits) = 384 runs
+#   G10, G6, G16 x GINE/D-MPNN x (10 BH CV + 4 BH Tests + 10 Suzuki) = 144
+#   The existing 70% training portion is split into 90% train / 10% validation.
+#   Select the checkpoint with the lowest internal validation loss.
 #
 # Submit from the repository root:
 #   sbatch slurm/grid_step1_all.sbatch
@@ -26,17 +27,13 @@
 # Override it at submit time (or remove the line) to use another node:
 #   sbatch --nodelist=<other-node> slurm/grid_step1_all.sbatch
 #
-# Cost: about 100 GPU-hours (about 1.1 s/epoch on BH, 2.7 s/epoch on Suzuki).
-# On one GPU that is roughly 4-5 days. The default wall time is 3 days; Slurm
-# will stop the job at the limit. Resubmit the same command to resume:
-# successful (dataset, split, cell) rows are skipped.
-#
-# If your cluster allows a longer wall time, submit with:
-#   sbatch --time=5-00:00:00 slurm/grid_step1_all.sbatch
+# Resubmit the same command to resume after the wall-time limit:
+# successful (dataset, split, encoder, cell, recipe) rows are skipped.
 #
 # Environment overrides (optional):
 #   ENV_NAME=syncat  MODULE_NAME=Miniconda3
-#   OUT=../logs/grid_step1_all/  EPOCHS=500  MC_PASSES=30
+#   OUT=../logs/selected3_validation_all/  EPOCHS=500  MC_PASSES=30
+#   ENCODERS="gine dmpnn"  CELLS="selected3"
 #   WORKERS=2  BATCH_SIZE=128  DRY_RUN=1
 # ---------------------------------------------------------------------------
 
@@ -88,7 +85,9 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 # --- settings ---------------------------------------------------------------
-OUT="${OUT:-../logs/grid_step1_all/}"
+OUT="${OUT:-../logs/selected3_validation_all/}"
+ENCODERS="${ENCODERS:-gine dmpnn}"
+CELLS="${CELLS:-selected3}"
 EPOCHS="${EPOCHS:-500}"
 MC_PASSES="${MC_PASSES:-30}"
 WORKERS="${WORKERS:-2}"
@@ -101,14 +100,17 @@ export TQDM_DISABLE=1
 
 mkdir -p "$OUT"
 
-# --- the full grid, one GPU, sequential ------------------------------------
+# --- the selected grid, one GPU, sequential --------------------------------
+read -r -a ENCODER_ARGS <<< "$ENCODERS"
+read -r -a CELL_ARGS <<< "$CELLS"
 CMD=(python -u -W ignore::FutureWarning run_approach1_grid.py
     --datasets all
     --cv_ids 1 2 3 4 5 6 7 8 9 10
     --test_ids 1 2 3 4
     --split_columns split_70
     --split_ids 0 1 2 3 4 5 6 7 8 9
-    --cells report16
+    --cells "${CELL_ARGS[@]}"
+    --encoders "${ENCODER_ARGS[@]}"
     --output_dir "$OUT"
     --epochs "$EPOCHS" --patience 0 --batch_size "$BATCH_SIZE"
     --lr 1e-3 --weight_decay 1e-5 --dropout 0.1
@@ -116,11 +118,12 @@ CMD=(python -u -W ignore::FutureWarning run_approach1_grid.py
     --reaction_combine concat --seed 42 --num_workers "$WORKERS"
     --shuffle_train --target_scaling zscore --loss mse
     --lr_scheduler multistep --lr_milestones 400 450 --lr_gamma 0.1
-    --merge_valid_into_train --checkpoint_select last
+    --valid_ratio 0.1 --checkpoint_select best_val
     --mc_dropout_passes "$MC_PASSES" --clip_predictions
     --device 0)
 
 echo "OUT=$OUT"
+echo "ENCODERS=$ENCODERS  CELLS=$CELLS"
 echo "EPOCHS=$EPOCHS  MC_PASSES=$MC_PASSES  WORKERS=$WORKERS  BATCH_SIZE=$BATCH_SIZE"
 printf 'Command:'
 printf ' %q' "${CMD[@]}"

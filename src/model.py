@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from gin import GIN
+from dmpnn import DMPNN
 from attention import ReactionSelfAttention
 
 # How the reactant vector r and the product vector p are combined into the
@@ -26,6 +27,9 @@ REACTANT_POOLINGS = ("mean", "sum", "rn")
 
 # Regression head architectures.
 HEADS = ("linear", "mlp")
+
+# Molecular encoders, sharing the same molecule-embedding interface.
+ENCODERS = ("gine", "dmpnn")
 
 
 class RelationPooling(nn.Module):
@@ -144,6 +148,7 @@ class model(nn.Module):
         reactant_tokens: str = "ind",
         reactant_pooling: str = "mean",
         head: str = "linear",
+        encoder: str = "gine",
     ) -> None:
         """
         Initialize the model.
@@ -191,6 +196,9 @@ class model(nn.Module):
             Regression head architecture (default is "linear"):
             "linear" for a single linear layer; "mlp" for a 2-layer MLP with
             ReLU and dropout.
+        encoder : str, optional
+            Molecular graph encoder: "gine" (default) or directed bond
+            message passing ("dmpnn"). Both sum atom states per molecule.
         """
         super(model, self).__init__()
         # Everything needed to rebuild this architecture; saved in checkpoints
@@ -208,8 +216,15 @@ class model(nn.Module):
             "reactant_tokens": str(reactant_tokens),
             "reactant_pooling": str(reactant_pooling),
             "head": str(head),
+            "encoder": str(encoder),
         }
-        self.gnn = GIN(
+        if encoder not in ENCODERS:
+            raise ValueError(
+                "encoder must be one of %s, got %r" % (list(ENCODERS), encoder)
+            )
+        self.encoder = encoder
+        encoder_cls = GIN if encoder == "gine" else DMPNN
+        self.gnn = encoder_cls(
             node_in_feats,
             edge_in_feats,
             num_layer,

@@ -17,6 +17,7 @@ LEGACY_CONFIG = {
     "drop_ratio": 0.1,
     "reactant_tokens": "ind",
     "head": "linear",
+    "encoder": "gine",
 }
 
 
@@ -27,6 +28,7 @@ def predict(
     device: int = 0,
     reactant_tokens: Optional[str] = None,
     head: Optional[str] = None,
+    encoder: Optional[str] = None,
 ) -> List[Tuple[torch.Tensor, List, List, List]]:
     """
     Run inference on a list of reaction SMILES strings.
@@ -45,6 +47,7 @@ def predict(
         device: GPU index to use if CUDA is available; falls back to CPU otherwise.
         reactant_tokens: Optional assertion; if provided, must match the checkpoint.
         head: Optional assertion; if provided, must match the checkpoint.
+        encoder: Optional assertion; if provided, must match the checkpoint.
 
     Returns:
         A list of predictions, one per batch. Each prediction is expected to be a tuple
@@ -104,6 +107,13 @@ def predict(
             raise ValueError(
                 "head assertion failed: checkpoint was configured with "
                 "%r, but %r was requested" % (expected_head, head)
+            )
+    if encoder is not None:
+        expected_encoder = config.get("encoder", "gine")
+        if encoder != expected_encoder:
+            raise ValueError(
+                "encoder assertion failed: checkpoint was configured with "
+                "%r, but %r was requested" % (expected_encoder, encoder)
             )
     net = model.from_config(config).to(device)
     net.load_state_dict(checkpoint["model_state_dict"])

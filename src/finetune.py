@@ -44,7 +44,7 @@ def _load_checkpoint_safely(net, checkpoint, logger):
     """
     saved_config = checkpoint.get("model_config")
     if saved_config is not None:
-        # Checkpoints saved before `reaction_combine`, `reactant_tokens`, `reactant_pooling`, or `head` existed.
+        # Defaults for checkpoints saved before these architecture options existed.
         saved_config = dict(
             {
                 "reaction_combine": "concat",
@@ -52,6 +52,7 @@ def _load_checkpoint_safely(net, checkpoint, logger):
                 "reactant_tokens": "ind",
                 "reactant_pooling": "mean",
                 "head": "linear",
+                "encoder": "gine",
             },
             **saved_config
         )
@@ -100,13 +101,17 @@ def _build_model(args, node_dim, edge_dim):
         reactant_tokens=getattr(args, "reactant_tokens", "ind"),
         reactant_pooling=getattr(args, "reactant_pooling", "mean"),
         head=getattr(args, "head", "linear"),
+        encoder=getattr(args, "encoder", "gine"),
     )
 
 
 def _training_dataset(args, folder):
     """
-    The training dataset: train.npz, plus valid.npz when
-    `--merge_valid_into_train` is set (the full 70% split).
+    By default, train.npz is the 90% fitting subset of the original 70%.
+
+    The remaining 10% already lives in valid.npz; leave it separate for best
+    epoch selection. Only the explicit legacy `--merge_valid_into_train` mode
+    joins both files back into the full 70% training pool.
     """
     parts = [GraphDataset(folder + "train.npz")]
     if getattr(args, "merge_valid_into_train", False):

@@ -12,54 +12,48 @@
 #SBATCH --output=slurm/logs/syncat-step1-%j.out
 #SBATCH --error=slurm/logs/syncat-step1-%j.err
 
-# Step 1: repeat the report's 16-configuration grid with the reaction_yield_nn
-# training recipe (z-scored targets, MSE, shuffling, MultiStepLR, 70% training
-# set, last-epoch checkpoint, 30 MC-dropout passes, clipped yields).
+# Run G10, G6 and G16 with both GINE and D-MPNN. Hold out 10% of the existing
+# training portion for internal validation (63/7/30 overall for 70/30 data).
+# Select the lowest-validation-loss checkpoint. Keep z-scored targets, MSE,
+# shuffling, MultiStepLR, 30 MC-dropout passes and clipped yields.
 #
 # ---------------------------------------------------------------------------
 # QUICK START (submit from the repository root)
 # ---------------------------------------------------------------------------
-# 1) Pilot: 8 runs (G1, G6, G10, G12 on BH fullcv01 and Suzuki split_0).
+# 1) Pilot: 12 runs (3 cells x 2 encoders x BH fullcv01 / Suzuki split_0).
 #       MODE=pilot sbatch slurm/grid_step1.sbatch
 #
-# 2) Full grid, 384 runs = 16 cells x (10 BH CV + 4 BH Tests + 10 Suzuki),
-#    as four parallel jobs with separate output folders:
-#       MODE=bh_g1_8     sbatch slurm/grid_step1.sbatch
-#       MODE=bh_g9_16    sbatch slurm/grid_step1.sbatch
-#       MODE=suzuki_g1_8 sbatch slurm/grid_step1.sbatch
-#       MODE=suzuki_g9_16 sbatch slurm/grid_step1.sbatch
+# 2) Full grid, 144 runs = 3 cells x 2 encoders x 24 splits,
+#    as two parallel jobs with separate output folders:
+#       MODE=bh     sbatch slurm/grid_step1.sbatch
+#       MODE=suzuki sbatch slurm/grid_step1.sbatch
 #
-# 3) Plumbing check on a GPU (tiny slices, 4 cells, 2 epochs, no BH test):
+# 3) Plumbing check on a GPU (tiny slices, 3 cells, 2 epochs, no BH test):
 #       MODE=smoke_light sbatch slurm/grid_step1.sbatch
 #
-# 4) Everything in ONE job on one GPU (sequential, about 4-5 days; resubmit
-#    to resume after the 3-day limit):
+# 4) Everything in ONE job on one GPU (sequential; resubmit to resume):
 #       sbatch slurm/grid_step1_all.sbatch
-#
-#    Cost from the report's logs (~1.1 s/epoch on BH, ~2.7 s/epoch on Suzuki):
-#    about 100 GPU-hours in total, or about 1 day on 4 GPUs.
 #
 # ---------------------------------------------------------------------------
 # MODE profiles
 # ---------------------------------------------------------------------------
-#   full          all 16 report cells, all 24 splits (default; 384 runs)
-#   pilot         G1/G6/G10/G12 on BH fullcv01 + Suzuki split_0 (8 runs)
-#   bh_g1_8       BH CV+Tests, G1-G8 (112 runs)
-#   bh_g9_16      BH CV+Tests, G9-G16 (112 runs)
-#   suzuki_g1_8   Suzuki split_0..9, G1-G8 (80 runs)
-#   suzuki_g9_16  Suzuki split_0..9, G9-G16 (80 runs)
-#   smoke_light   tiny slices, 4 cells, 2 epochs (8 runs; plumbing only)
+#   full          G10/G6/G16, both encoders, all 24 splits (default; 144 runs)
+#   pilot         BH fullcv01 + Suzuki split_0 (12 runs)
+#   bh            BH CV+Tests, both encoders (84 runs)
+#   suzuki        Suzuki split_0..9, both encoders (60 runs)
+#   smoke_light   tiny slices, 2 epochs (12 runs; plumbing only)
 #
 # Environment overrides (all optional):
-#   DATASETS=all|bh|suzuki   CELLS="label label ..."   OUT=../logs/...
+#   DATASETS=all|bh|suzuki   CELLS="selected3"   OUT=../logs/...
+#   ENCODERS="gine dmpnn" (set gine or dmpnn for a single-encoder job)
 #   EXTRA_ARGS="--bh_splits ..."   EPOCHS=500   MC_PASSES=30
 #   WORKERS=2   BATCH_SIZE=128   ENV_NAME=syncat   MODULE_NAME=Miniconda3
 #   DRY_RUN=1   print the resolved command and exit before using the GPU
 #
 # Example with a shorter wall time and a custom output folder:
-#   MODE=bh_g1_8 OUT=../logs/step1_try1/ sbatch --time=1-00:00:00 slurm/grid_step1.sbatch
+#   MODE=bh OUT=../logs/selected3_try1/ sbatch --time=1-00:00:00 slurm/grid_step1.sbatch
 #
-# Resubmit the same command to resume: successful (dataset, split, cell) rows
+# Resubmit the same command to resume: successful matching encoder/recipe rows
 # are skipped. Add --rerun_successful via EXTRA_ARGS to repeat them.
 # ---------------------------------------------------------------------------
 
@@ -120,6 +114,7 @@ export TQDM_DISABLE=1
 MODE="${MODE:-full}"
 DATASETS="${DATASETS:-}"
 CELLS="${CELLS:-}"
+ENCODERS="${ENCODERS:-gine dmpnn}"
 OUT="${OUT:-}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 EPOCHS="${EPOCHS:-500}"
@@ -127,56 +122,43 @@ MC_PASSES="${MC_PASSES:-30}"
 WORKERS="${WORKERS:-2}"
 BATCH_SIZE="${BATCH_SIZE:-128}"
 
-PILOT_CELLS="ind-reactants-mean-linear ind-none-rn-mlp comb-reactants-mean-mlp comb-reactants-rn-mlp"
-BH_G1_8_CELLS="ind-reactants-mean-linear ind-reactants-mean-mlp ind-none-mean-linear ind-none-mean-mlp ind-none-rn-linear ind-none-rn-mlp ind-reactants-rn-linear ind-reactants-rn-mlp"
-BH_G9_16_CELLS="comb-reactants-mean-linear comb-reactants-mean-mlp comb-reactants-rn-linear comb-reactants-rn-mlp comb-none-mean-linear comb-none-mean-mlp comb-none-rn-linear comb-none-rn-mlp"
 SMOKE_ARGS=()
 
 case "$MODE" in
     pilot)
         DATASETS="${DATASETS:-all}"
-        CELLS="${CELLS:-$PILOT_CELLS}"
-        OUT="${OUT:-../logs/step1_pilot/}"
+        CELLS="${CELLS:-selected3}"
+        OUT="${OUT:-../logs/selected3_validation_pilot/}"
         if [ -z "$EXTRA_ARGS" ]; then
             EXTRA_ARGS="--bh_splits fullcv01_split70 --suzuki_splits split_0"
         fi
         ;;
-    bh_g1_8)
+    bh)
         DATASETS="${DATASETS:-bh}"
-        CELLS="${CELLS:-$BH_G1_8_CELLS}"
-        OUT="${OUT:-../logs/step1_bh_g1_8/}"
+        CELLS="${CELLS:-selected3}"
+        OUT="${OUT:-../logs/selected3_validation_bh/}"
         ;;
-    bh_g9_16)
-        DATASETS="${DATASETS:-bh}"
-        CELLS="${CELLS:-$BH_G9_16_CELLS}"
-        OUT="${OUT:-../logs/step1_bh_g9_16/}"
-        ;;
-    suzuki_g1_8)
+    suzuki)
         DATASETS="${DATASETS:-suzuki}"
-        CELLS="${CELLS:-$BH_G1_8_CELLS}"
-        OUT="${OUT:-../logs/step1_suzuki_g1_8/}"
-        ;;
-    suzuki_g9_16)
-        DATASETS="${DATASETS:-suzuki}"
-        CELLS="${CELLS:-$BH_G9_16_CELLS}"
-        OUT="${OUT:-../logs/step1_suzuki_g9_16/}"
+        CELLS="${CELLS:-selected3}"
+        OUT="${OUT:-../logs/selected3_validation_suzuki/}"
         ;;
     full)
         DATASETS="${DATASETS:-all}"
-        CELLS="${CELLS:-report16}"
-        OUT="${OUT:-../logs/grid_step1/}"
+        CELLS="${CELLS:-selected3}"
+        OUT="${OUT:-../logs/selected3_validation_full/}"
         ;;
     smoke_light)
         DATASETS="${DATASETS:-all}"
-        CELLS="${CELLS:-report16}"
-        OUT="${OUT:-../logs/step1_smoke_light/}"
+        CELLS="${CELLS:-selected3}"
+        OUT="${OUT:-../logs/selected3_validation_smoke_light/}"
         # Keep an explicit EPOCHS/MC_PASSES override; otherwise use tiny values.
         if [ "$EPOCHS" = "500" ]; then EPOCHS=2; fi
         if [ "$MC_PASSES" = "30" ]; then MC_PASSES=3; fi
         SMOKE_ARGS=(--smoke --smoke_profile light)
         ;;
     *)
-        echo "ERROR: unknown MODE='$MODE'. Use pilot, bh_g1_8, bh_g9_16, suzuki_g1_8, suzuki_g9_16, full, or smoke_light." >&2
+        echo "ERROR: unknown MODE='$MODE'. Use pilot, bh, suzuki, full, or smoke_light." >&2
         exit 2
         ;;
 esac
@@ -185,6 +167,7 @@ mkdir -p "$OUT"
 
 # --- build the command (arrays keep spaces in labels/arguments safe) --------
 read -r -a CELL_ARGS <<< "$CELLS"
+read -r -a ENCODER_ARGS <<< "$ENCODERS"
 CMD=(python -u -W ignore::FutureWarning run_approach1_grid.py
     --datasets "$DATASETS"
     --cv_ids 1 2 3 4 5 6 7 8 9 10
@@ -192,6 +175,7 @@ CMD=(python -u -W ignore::FutureWarning run_approach1_grid.py
     --split_columns split_70
     --split_ids 0 1 2 3 4 5 6 7 8 9
     --cells "${CELL_ARGS[@]}"
+    --encoders "${ENCODER_ARGS[@]}"
     --output_dir "$OUT"
     --epochs "$EPOCHS" --patience 0 --batch_size "$BATCH_SIZE"
     --lr 1e-3 --weight_decay 1e-5 --dropout 0.1
@@ -199,7 +183,7 @@ CMD=(python -u -W ignore::FutureWarning run_approach1_grid.py
     --reaction_combine concat --seed 42 --num_workers "$WORKERS"
     --shuffle_train --target_scaling zscore --loss mse
     --lr_scheduler multistep --lr_milestones 400 450 --lr_gamma 0.1
-    --merge_valid_into_train --checkpoint_select last
+    --valid_ratio 0.1 --checkpoint_select best_val
     --mc_dropout_passes "$MC_PASSES" --clip_predictions)
 
 if [ -n "$EXTRA_ARGS" ]; then
@@ -215,6 +199,7 @@ echo "DATASETS=$DATASETS"
 echo "OUT=$OUT"
 echo "EPOCHS=$EPOCHS  MC_PASSES=$MC_PASSES  WORKERS=$WORKERS  BATCH_SIZE=$BATCH_SIZE"
 echo "CELLS=$CELLS"
+echo "ENCODERS=$ENCODERS"
 printf 'Command:'
 printf ' %q' "${CMD[@]}"
 printf '\n'

@@ -32,6 +32,9 @@ pooling cells; the sum-pooling cells were added later):
     G15 comb-none-rn-linear         G16 comb-none-rn-mlp
 
 Supports both fast smoke testing and full cluster execution with resumption.
+
+By default, only G10, G6 and G16 are run, each with GINE and D-MPNN.
+The prepared 90/10 train/validation split is retained for best-epoch selection.
 """
 
 import argparse
@@ -77,7 +80,7 @@ APPROACHES = {
 
 
 def _build_cells() -> List[dict]:
-    """Builds the 16 cells of the grid from the model constants."""
+    """Builds the 24 historical cells from the model constants."""
     cells = []
     for tokens, attention_on, pooling, head in itertools.product(
         REACTANT_TOKENS, ("reactants", "none"), REACTANT_POOLINGS, HEADS
@@ -99,6 +102,13 @@ def _build_cells() -> List[dict]:
 
 CELLS = _build_cells()
 
+# Requested comparison, in the order shown in the experiment shortlist.
+SELECTED_CELLS = (
+    "comb-reactants-mean-mlp",  # G10
+    "ind-none-rn-mlp",  # G6
+    "comb-none-rn-mlp",  # G16
+)
+
 METRICS = [
     "train_r2",
     "train_mae",
@@ -109,6 +119,8 @@ METRICS = [
     "test_r2_det",
     "test_mae_det",
     "test_rmse_det",
+    "best_epoch",
+    "val_loss",
     "trainable_parameters",
     "epochs_ran",
     "train_runtime_sec",
@@ -143,6 +155,22 @@ RECIPE_COLUMNS = [
     "mc_dropout_passes",
     "clip_predictions",
 ]
+
+# These settings also determine whether an existing result can be reused.
+RUN_CONFIG_DEFAULTS = {
+    "layer": 3,
+    "emb_dim": 384,
+    "attention_layer": 1,
+    "num_heads": 1,
+    "reaction_combine": "concat",
+    "dropout": 0.1,
+    "batch_size": 128,
+    "lr": 1e-3,
+    "lr_gamma": 0.1,
+    "patience": 0,
+    "valid_ratio": 0.1,
+    "smoke": False,
+}
 
 
 def _slice_npz(src_path: str, dst_path: str, n_samples: int) -> None:
@@ -273,8 +301,21 @@ def _new_row(
         "attention_on": cell["attention_on"],
         "reactant_pooling": cell["reactant_pooling"],
         "head": cell["head"],
+        "encoder": getattr(base_args, "encoder", "gine"),
         "seed": base_args.seed,
+        **{
+            key: getattr(base_args, key, default)
+            for key, default in RUN_CONFIG_DEFAULTS.items()
+        },
+        "smoke_profile": (
+            getattr(base_args, "smoke_profile", "full")
+            if getattr(base_args, "smoke", False) else "off"
+        ),
         "n_train": None,
+        "n_valid": None,
+        "n_test": None,
+        "best_epoch": None,
+        "val_loss": None,
         "epochs": base_args.epochs,
         "loss": getattr(base_args, "loss", "huber"),
         "target_scaling": getattr(base_args, "target_scaling", "none"),
@@ -344,12 +385,13 @@ def run_cell(
 
     set_seed(run_opts.seed)
     logger.info(
-        "=== RUNNING: dataset=%s split=%s kind=%s cell=%s "
+        "=== RUNNING: dataset=%s split=%s kind=%s encoder=%s cell=%s "
         "(tokens=%s, attention_on=%s, pooling=%s, head=%s) ==="
         % (
             dataset_name,
             split_name,
             split_kind,
+            run_opts.encoder,
             cell["label"],
             cell["reactant_tokens"],
             cell["attention_on"],
@@ -440,6 +482,10 @@ def run_cell(
             {
                 "status": "success",
                 "n_train": len(train_set),
+                "n_valid": result["n_valid"],
+                "n_test": result["n_test"],
+                "best_epoch": result["best_epoch"],
+                "val_loss": result["val_loss"],
                 "train_r2": train_metrics.get("r2"),
                 "train_mae": train_metrics.get("mae"),
                 "train_rmse": train_metrics.get("rmse"),
@@ -481,6 +527,7 @@ def summarize_grid(df: pd.DataFrame) -> pd.DataFrame:
     group_cols = [
         "dataset",
         "split_kind",
+        "encoder",
         "cell",
         "approach",
         "reactant_tokens",
@@ -583,7 +630,10 @@ def _resolve_eval_datasets(
 def _load_existing_results(per_split_csv: str) -> List[dict]:
     """Load existing results if resuming."""
     if os.path.isfile(per_split_csv):
-        df_existing = pd.read_csv(per_split_csv)
+        df_existing = pd.read_csv(per_split_csv, dtype={"lr_milestones": str})
+        if "encoder" not in df_existing:
+            df_existing["encoder"] = "gine"
+        df_existing["encoder"] = df_existing["encoder"].fillna("gine")
         return df_existing.to_dict("records")
     return []
 
@@ -621,6 +671,15 @@ def build_grid_parser() -> argparse.ArgumentParser:
     """Builds the grid parser on top of the shared finetuning options."""
     parser = build_parser()
     parser.set_defaults(split_ids=list(range(10)))
+
+    parser.add_argument(
+        "--encoders",
+        nargs="+",
+        choices=["gine", "dmpnn"],
+        default=["gine", "dmpnn"],
+        help="molecular encoders to compare (default: gine dmpnn); "
+        "use this option instead of the single-run --encoder",
+    )
 
     # Grid evaluation specific arguments
     parser.add_argument(
@@ -685,15 +744,16 @@ def build_grid_parser() -> argparse.ArgumentParser:
         "--cells",
         type=str,
         nargs="*",
-        default=["all"],
-        help="which cells to run: 'all', 'report16' (the 16 mean/rn cells of "
+        default=["selected3"],
+        help="which cells to run: 'selected3' (default: G10, G6, G16), "
+        "'all', 'report16' (the 16 mean/rn cells of "
         "the original report), any cell label (e.g. comb-reactants-rn-mlp), or "
         "any approach name (e.g. approach_1)",
     )
     parser.add_argument(
         "--output_dir",
         type=str,
-        default="../logs/approach1_grid/",
+        default="../logs/selected3_validation/",
         help="directory to write logs, checkpoints and CSV results",
     )
     parser.add_argument(
@@ -708,12 +768,15 @@ def _select_cells(selected: List[str]) -> List[dict]:
     """Resolves --cells (all / report16 / labels / approach names) to grid cells."""
     if "all" in selected:
         return list(CELLS)
+    if selected == ["selected3"]:
+        return [next(c for c in CELLS if c["label"] == label) for label in SELECTED_CELLS]
     wanted = set(selected)
     chosen = [
         c
         for c in CELLS
         if c["label"] in wanted
         or c["approach"] in wanted
+        or ("selected3" in wanted and c["label"] in SELECTED_CELLS)
         or ("report16" in wanted and c["reactant_pooling"] in REPORT16_POOLINGS)
     ]
     if not chosen:
@@ -723,6 +786,8 @@ def _select_cells(selected: List[str]) -> List[dict]:
 
 def _light_smoke_cells(cells: List[dict]) -> List[dict]:
     """Keeps the light-profile cells, or the first selected cells if none match."""
+    if all(c["label"] in SELECTED_CELLS for c in cells):
+        return list(cells)
     light = [c for c in cells if c["label"] in LIGHT_CELLS]
     return light or list(cells)[:2]
 
@@ -766,6 +831,28 @@ def _keep_light_datasets(eval_datasets):
     return cv_only or eval_datasets
 
 
+def _run_key(row):
+    """A molecular encoder is part of the identity of an experiment."""
+    return (
+        row.get("dataset"),
+        row.get("split"),
+        row.get("cell", row.get("label")),
+        row.get("encoder", "gine"),
+    )
+
+
+def _successful_run(row, expected):
+    """Do not reuse a last-epoch or differently configured training result."""
+    return (
+        _run_key(row) == _run_key(expected)
+        and row.get("status") == "success"
+        and row.get("seed") == expected["seed"]
+        and all(row.get(column) == expected[column] for column in RECIPE_COLUMNS)
+        and all(row.get(column) == expected[column] for column in RUN_CONFIG_DEFAULTS)
+        and row.get("smoke_profile") == expected["smoke_profile"]
+    )
+
+
 def main():
     parser = build_grid_parser()
     args = parser.parse_args()
@@ -807,28 +894,28 @@ def main():
             eval_datasets = _keep_light_datasets(eval_datasets)
         results = _load_existing_results(per_split_csv)
 
-        for dataset_name, split_name, split_kind, npz_dir, rxn_col, y_col in eval_datasets:
+        experiments = itertools.product(dict.fromkeys(args.encoders), eval_datasets)
+        for encoder, dataset in experiments:
+            dataset_name, split_name, split_kind, npz_dir, rxn_col, y_col = dataset
             dataset_args = copy.copy(args)
             dataset_args.reaction_column = rxn_col
             dataset_args.y_column = y_col
+            dataset_args.encoder = encoder
 
             for cell in active_cells:
-                already_done = any(
-                    r.get("dataset") == dataset_name
-                    and r.get("split") == split_name
-                    and r.get("cell", r.get("label")) == cell["label"]
-                    and r.get("status") == "success"
-                    for r in results
+                expected = _new_row(
+                    dataset_args, dataset_name, split_name, split_kind, cell
                 )
+                already_done = any(_successful_run(r, expected) for r in results)
                 if already_done and not args.rerun_successful:
                     logger.info(
-                        "--- %s / %s / %s: already successful, skipping"
-                        % (dataset_name, split_name, cell["label"])
+                        "--- %s / %s / %s / %s: already successful, skipping"
+                        % (encoder, dataset_name, split_name, cell["label"])
                     )
                     continue
 
                 run_dir = os.path.join(
-                    args.output_dir, "runs", dataset_name, split_name, cell["label"]
+                    args.output_dir, "runs", encoder, dataset_name, split_name, cell["label"]
                 )
                 os.makedirs(run_dir, exist_ok=True)
                 row = run_cell(
@@ -847,9 +934,7 @@ def main():
                     (
                         i
                         for i, r in enumerate(results)
-                        if r.get("dataset") == dataset_name
-                        and r.get("split") == split_name
-                        and r.get("cell", r.get("label")) == cell["label"]
+                        if _run_key(r) == _run_key(row)
                     ),
                     None,
                 )

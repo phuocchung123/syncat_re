@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from torch.optim import Adam
 from tqdm import tqdm
+from artifact_io import atomic_output_path
 from validation import validation, compute_regression_metrics
 from utils import setup_logging
 from multi_gpu import broadcast_flag, gather_lists, is_main_process, unwrap
@@ -77,21 +78,22 @@ def _save_checkpoint(
     y_mean,
     y_std,
 ):
-    """Writes a checkpoint with the architecture, scheduler and target scaler."""
-    torch.save(
-        {
-            "epoch": epoch,
-            "model_state_dict": plain_net.state_dict(),
-            "model_config": plain_net.config,
-            "val_loss": val_loss,
-            "scheduler_state_dict": (
-                scheduler.state_dict() if scheduler is not None else None
-            ),
-            "scheduler_type": scheduler_type,
-            "target_scaler": {"mean": y_mean, "std": y_std},
-        },
-        model_path,
-    )
+    """Replace the checkpoint after its complete contents have been written."""
+    with atomic_output_path(model_path) as temporary_path:
+        torch.save(
+            {
+                "epoch": epoch,
+                "model_state_dict": plain_net.state_dict(),
+                "model_config": plain_net.config,
+                "val_loss": val_loss,
+                "scheduler_state_dict": (
+                    scheduler.state_dict() if scheduler is not None else None
+                ),
+                "scheduler_type": scheduler_type,
+                "target_scaler": {"mean": y_mean, "std": y_std},
+            },
+            temporary_path,
+        )
 
 
 def _update_checkpoint(

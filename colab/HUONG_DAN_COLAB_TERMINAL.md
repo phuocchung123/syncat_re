@@ -6,9 +6,11 @@ Thư mục Windows hiện tại là `syncat_re copy`; thư mục làm việc tr�
 hướng dẫn là `/content/syncat_re_copy_git`.
 
 Branch `step1_recipe` được giữ nguyên ở commit
-`a1ec9cdf21569145f5a7468ebd9db4aca9f7e4f5`. Branch `colab` được tạo riêng cho
-hướng dẫn Colab; mã huấn luyện và dữ liệu của hai branch giống nhau tại thời
-điểm tạo branch. Lệnh huấn luyện là `python -u src/run_approach1_grid.py ...`.
+`a1ec9cdf21569145f5a7468ebd9db4aca9f7e4f5`. Branch `colab` bổ sung hướng dẫn dùng
+terminal và tiện ích lưu kết quả trên Drive. Kiến trúc, dữ liệu và cách chọn
+checkpoint theo validation được giữ nguyên; checkpoint/lịch sử được ghi qua
+file tạm để giảm rủi ro ghi dở. Lệnh huấn luyện gốc là
+`python -u src/run_approach1_grid.py ...`.
 
 ZIP trước đây chỉ là một cách chuyển bản sao mã nguồn và dữ liệu từ máy local.
 Ở repository này, cả source code lẫn train.npz/valid.npz/test.npz của split_1
@@ -267,3 +269,100 @@ pull lấy commit mới từ GitHub; các thay đổi chưa commit/push ở Wind
 trên máy Colab. Đặt log/checkpoint ngoài thư mục source như các lệnh ở trên để
 thư mục Git dễ giữ sạch. Sparse checkout chỉ giới hạn thư mục được tải, không
 tự đồng bộ file sửa ở Windows.
+
+## 10. Tự động lưu checkpoint và kết quả vào Google Drive đã mount
+
+Với Drive đã được mount sẵn, có thể chạy toàn bộ bằng terminal và lưu trực tiếp
+lên Drive. Git dùng để đồng bộ mã nguồn; các file kết quả được lưu vào Drive.
+
+Sau khi cập nhật branch `colab` trên máy Colab, chạy:
+
+```bash
+cd /content/syncat_re_copy_git
+python colab/run_g16_drive.py --epochs 2 --mc-passes 3
+```
+
+Nếu trước đây bạn clone bằng sparse checkout chỉ có `src` và dữ liệu, sau khi
+pull bản mới hãy thêm thư mục script trước khi chạy lệnh trên:
+
+```bash
+git sparse-checkout add colab
+```
+
+Đây là lần kiểm tra hai epoch trên đúng split_1 và đúng kiến trúc G16/D-MPNN.
+Lệnh đầy đủ:
+
+```bash
+python colab/run_g16_drive.py --epochs 500 --batch-size 16 --mc-passes 30
+```
+
+File này gọi lại `src/run_approach1_grid.py` với cấu hình G16/dmpnn/split_1,
+validation riêng và `best_val`; không tạo một vòng huấn luyện khác. Trước khi
+chạy, nó kiểm tra GPU, các NPZ và Drive thực sự đã mount tại `/content/drive`.
+Nếu Drive chưa mount, nó dừng trước khi tạo thư mục kết quả, tránh ghi nhầm vào
+ổ đĩa tạm dưới đường dẫn có tên giống Drive.
+
+Mỗi lần chạy có một thư mục mới, ví dụ:
+
+```text
+My Drive/
+  SynCat_runs/
+    G16_dmpnn_split1_<thời điểm>_<mã riêng>/
+      run_config.json
+      approach1_per_split.csv
+      approach1_summary.csv
+      grid.log
+      runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/
+        model.pt
+        monitor/monitor.log
+        monitor/history.json
+        images/
+```
+
+Terminal in ra đường dẫn thực tế của lần chạy và file monitor.log để bạn xem
+tiến trình. Có thể chọn thư mục Drive khác:
+
+```bash
+python colab/run_g16_drive.py \
+  --save-root /content/drive/MyDrive/MyExperiments \
+  --epochs 500
+```
+
+`--save-root` phải nằm trong Drive đã mount. Tham số này cũng hỗ trợ đường dẫn
+Shared Drive trong `/content/drive`. Không cần ZIP hoặc thao tác Download sau
+mỗi epoch; chương trình ghi trực tiếp vào thư mục Drive đã chọn.
+
+### Các file được tự động lưu khi nào?
+
+| File | Thời điểm ghi |
+| --- | --- |
+| `model.pt` | Khi validation loss cải thiện; giữ checkpoint tốt nhất |
+| `monitor/history.json` | Cuối mỗi epoch hoàn tất |
+| `monitor/monitor.log` | Trong quá trình huấn luyện và đánh giá |
+| Các biểu đồ trong `images/` | Sau mỗi epoch và khi đánh giá cuối |
+| `approach1_per_split.csv`, `approach1_summary.csv` | Sau khi thí nghiệm và đánh giá kết thúc |
+| `run_config.json` | Trước khi bắt đầu huấn luyện |
+
+Checkpoint và lịch sử được ghi vào file tạm cùng thư mục rồi mới thay thế file
+đích. Nếu ghi thất bại trước khi thay thế, file hoàn chỉnh trước đó được giữ
+lại. Đây là biện pháp giảm rủi ro ghi dở; đồng bộ từ filesystem Drive lên dịch
+vụ lưu trữ vẫn phụ thuộc Drive và kết nối. Nếu runtime bị hủy ngay giữa lúc ghi,
+không bảo đảm giữ được thay đổi mới nhất chưa hoàn thành.
+
+Nếu đang huấn luyện bằng lệnh cũ với output_dir trên `/content`, việc chạy lệnh
+trên sẽ tạo một thí nghiệm mới; nó không chuyển thư mục đích của tiến trình đang
+chạy. Chỉ dùng lệnh mới cho lần chạy tiếp theo, hoặc sao chép các file đã lưu
+của lần chạy hiện tại sang Drive trước khi dừng runtime.
+
+**Lưu checkpoint và tiếp tục huấn luyện là hai việc khác nhau.** Hiện `model.pt`
+giữ model tốt nhất, cấu hình, scheduler và target scaler; chưa có đầy đủ trạng
+thái Adam/RNG để tiếp tục chính xác từ epoch đang dở. Runner tạo thư mục mới để
+giữ kết quả cũ; không tự resume. Các file đã ghi hoàn tất trên Drive vẫn có thể
+được dùng để đánh giá/dự đoán sau khi Colab ngắt phiên. Trong khi đang train,
+CSV test cuối có thể chưa tồn tại; hãy xem history.json và monitor.log.
+
+Để chỉ xem lệnh sẽ chạy, không tạo thư mục hoặc bắt đầu training:
+
+```bash
+python colab/run_g16_drive.py --dry-run
+```

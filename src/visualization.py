@@ -2,6 +2,7 @@ import os
 import json
 import numpy as np
 import matplotlib
+from artifact_io import atomic_output_path
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -74,10 +75,10 @@ def record_epoch(history: dict, split: str, loss: float, metrics: dict) -> None:
 
 
 def save_history(history: dict, path: str) -> None:
-    """Writes the history to a JSON file."""
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(history, f, indent=2)
+    """Replace history only after the new JSON has been written completely."""
+    with atomic_output_path(path) as temporary_path:
+        with open(temporary_path, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
 
 
 def _style_axes(ax, ylabel: str, title: str) -> None:

@@ -6,11 +6,11 @@ Thư mục Windows hiện tại là `syncat_re copy`; thư mục làm việc tr�
 hướng dẫn là `/content/syncat_re_copy_git`.
 
 Branch `step1_recipe` được giữ nguyên ở commit
-`a1ec9cdf21569145f5a7468ebd9db4aca9f7e4f5`. Branch `colab` bổ sung hướng dẫn dùng
-terminal và tiện ích lưu kết quả trên Drive. Kiến trúc, dữ liệu và cách chọn
-checkpoint theo validation được giữ nguyên; checkpoint/lịch sử được ghi qua
-file tạm để giảm rủi ro ghi dở. Lệnh huấn luyện gốc là
-`python -u src/run_approach1_grid.py ...`.
+`a1ec9cdf21569145f5a7468ebd9db4aca9f7e4f5`. Hướng dẫn này chạy trực tiếp file cũ
+`src/run_approach1_grid.py`, dùng tham số `--output_dir` có sẵn để lưu log,
+checkpoint và kết quả vào thư mục Google Drive đã mount. Không cần chạy thêm
+script huấn luyện hoặc script sao lưu nào. Cấu hình G16 và cách chọn checkpoint
+theo validation được giữ nguyên.
 
 ZIP trước đây chỉ là một cách chuyển bản sao mã nguồn và dữ liệu từ máy local.
 Ở repository này, cả source code lẫn train.npz/valid.npz/test.npz của split_1
@@ -56,9 +56,8 @@ có, vì vậy cần kiểm tra trước.
 
 ## 3. Đưa branch colab lên GitHub và clone bằng Git
 
-Branch `colab` mới tạo hiện ở máy Windows; chưa tự động xuất hiện trên GitHub.
-Nếu muốn clone đúng branch này trên Colab, trước tiên chạy trong terminal
-Windows để publish branch:
+Để clone branch `colab`, branch và các commit cần dùng phải có trên GitHub.
+Chạy trong terminal Windows để publish hoặc cập nhật branch khi cần:
 
 ```powershell
 git -C "D:/workspace/syncat_folder/syncat_re copy" push -u origin colab
@@ -74,16 +73,27 @@ apt-get update
 apt-get install -y gh
 ```
 
-Đăng nhập bằng trình duyệt và cấu hình Git sử dụng phiên đăng nhập:
+Đăng nhập bằng trình duyệt:
 
 ```bash
 gh auth login --hostname github.com --git-protocol https --web
-gh auth setup-git --hostname github.com
 ```
 
-Làm theo mã xác thực và địa chỉ trình duyệt được terminal hiển thị. Không cần
-đưa token vào URL clone. Nếu repository truy cập công khai, bước đăng nhập có
-thể bỏ qua.
+Khi được hỏi `Authenticate Git with your GitHub credentials?`, chọn Yes. Nếu
+Colab báo không có clipboard hoặc không mở được trình duyệt (`xdg-open`), mở
+https://github.com/login/device bằng trình duyệt trên máy tính của bạn, nhập mã
+one-time đang hiển thị trong terminal và hoàn thành cấp quyền. Giữ terminal mở
+để đợi đăng nhập thành công. Nếu mã hết hạn, chạy lại lệnh đăng nhập lấy mã mới.
+
+Sau khi terminal trở lại dấu nhắc, cấu hình Git và kiểm tra:
+
+```bash
+gh auth setup-git --hostname github.com
+gh auth status
+```
+
+Không cần đưa token vào URL clone. Nếu repository truy cập công khai, bước
+đăng nhập có thể bỏ qua.
 
 Sau khi branch `colab` đã được publish, chạy trong terminal Colab:
 
@@ -148,16 +158,62 @@ tại. PyG hỗ trợ batch đồ thị; RDKit hỗ trợ phân tử; pandas/sci
 dùng cho bảng dữ liệu và chỉ số; matplotlib vẽ biểu đồ. Phiên bản thư viện có
 thể khác server, nên không hứa kết quả giống từng bit.
 
-## 6. Chạy thử đúng split_1 trong hai epoch
+## 6. Mount Google Drive trước khi tạo thư mục kết quả
+
+Nếu Drive đã mount trên đúng máy Colab đang dùng, thực hiện phần kiểm tra trong
+terminal bên dưới. Với một runtime mới, có thể phải mount và cấp quyền lại.
+
+### 6.1. Mount bằng extension Colab của VS Code
+
+1. Mở một file `.ipynb` có sẵn hoặc notebook trống trong VS Code. Chọn kernel
+   thuộc **cùng server Colab** với terminal huấn luyện.
+2. Nhấn Ctrl+Shift+P, chọn **Colab: Mount Google Drive to Server...**.
+3. Extension thêm một ô mã vào notebook, thường có nội dung:
+
+   ```python
+   from google.colab import drive
+   drive.mount('/content/drive')
+   ```
+
+4. Chỉ chạy ô mount này và hoàn thành đăng nhập/cấp quyền Google Drive. Đây là
+   bước xác thực kết nối Drive; không bấm Run All notebook huấn luyện. Không
+   dán hai dòng Python trên trực tiếp vào terminal Bash.
+5. Khi mount hoàn tất, quay lại terminal Colab để chạy các bước còn lại.
+
+Nếu không thấy lệnh Mount Google Drive, kiểm tra file `.ipynb` đang là tab hoạt
+động và đã chọn đúng kernel Colab. Mount ở server khác sẽ không làm Drive xuất
+hiện trong terminal hiện tại.
+
+Nguồn: [hướng dẫn mount Drive của Google](https://github.com/googlecolab/colab-vscode/wiki/User-Guide#mounting-google-drive).
+
+### 6.2. Xác nhận Drive đã mount thật trong terminal
+
+```bash
+python -c "import os; from pathlib import Path; assert os.path.ismount('/content/drive') and Path('/content/drive/MyDrive').is_dir(), 'Drive chua mount: hay hoan thanh buoc 6.1 tren cung server'; print('Google Drive da san sang')"
+```
+
+Chỉ tiếp tục khi thấy `Google Drive da san sang`. Không tự tạo thư mục
+`/content/drive/MyDrive` nếu kiểm tra thất bại: việc đó có thể tạo một thư mục
+bình thường trên ổ đĩa tạm, không phải Drive đã kết nối.
+
+Khi kiểm tra thành công, đường dẫn `/content/drive/MyDrive` tương ứng với
+**My Drive** trong tài khoản Google Drive. Các lệnh huấn luyện bên dưới sẽ tự
+tạo thư mục `SynCat_logs` tại đây.
+
+## 7. Chạy thử đúng split_1 trong hai epoch
 
 Chạy từ `/content/syncat_re_copy_git`:
 
 ```bash
+(
+set -e
+cd /content/syncat_re_copy_git
+python -c "import os; from pathlib import Path; assert os.path.ismount('/content/drive') and Path('/content/drive/MyDrive').is_dir(), 'Drive chua mount; dung lai va thuc hien buoc 6'"
 python -u src/run_approach1_grid.py \
   --Data_folder /content/syncat_re_copy_git/Data/ \
   --datasets suzuki --split_ids 1 \
   --cells comb-none-rn-mlp --encoders dmpnn \
-  --output_dir /content/syncat_re_copy_results/G16_dmpnn_split1_check \
+  --output_dir /content/drive/MyDrive/SynCat_logs/G16_dmpnn_split1_check \
   --epochs 2 --patience 0 --batch_size 16 \
   --emb_dim 384 --layer 2 --dropout 0.1 \
   --attention_layer 2 --num_heads 16 --reaction_combine concat \
@@ -166,7 +222,12 @@ python -u src/run_approach1_grid.py \
   --lr_scheduler multistep --lr_milestones 400 450 --lr_gamma 0.1 \
   --valid_ratio 0.1 --checkpoint_select best_val \
   --mc_dropout_passes 3 --clip_predictions
+)
 ```
+
+Hai dấu ngoặc tròn gom các lệnh thành một nhóm. `set -e` dừng nhóm nếu kiểm tra
+Drive thất bại, trước khi file Python tạo thư mục đầu ra. Đây là các lệnh gõ
+trực tiếp trong terminal, không cần tạo file script mới.
 
 Hai epoch dùng để kiểm tra thực thi, không phải kết quả benchmark. Giữ nguyên
 độ sâu/embedding/tập dữ liệu. Không dùng `--smoke`, vì chế độ đó dùng split_0
@@ -176,7 +237,7 @@ G16 vì cấu hình này là `none`.
 Mở terminal Colab thứ hai, rồi xem log của lần kiểm tra:
 
 ```bash
-tail -F /content/syncat_re_copy_results/G16_dmpnn_split1_check/runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/monitor/monitor.log
+tail -F /content/drive/MyDrive/SynCat_logs/G16_dmpnn_split1_check/runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/monitor/monitor.log
 ```
 
 `tail -F` hiển thị các dòng log mới. Ctrl+C ở terminal xem log chỉ dừng xem log;
@@ -185,22 +246,26 @@ Ctrl+C ở terminal huấn luyện dừng chương trình huấn luyện.
 Sau khi lần kiểm tra kết thúc, kiểm tra trạng thái trước khi chạy đầy đủ:
 
 ```bash
-python -c "import pandas as pd; p='/content/syncat_re_copy_results/G16_dmpnn_split1_check/approach1_per_split.csv'; d=pd.read_csv(p); print(d[['encoder','cell','split','status','error']].to_string(index=False))"
+python -c "import pandas as pd; p='/content/drive/MyDrive/SynCat_logs/G16_dmpnn_split1_check/approach1_per_split.csv'; d=pd.read_csv(p); print(d[['encoder','cell','split','status','error']].to_string(index=False))"
 ```
 
 Chỉ tiếp tục khi đúng một dòng G16/dmpnn/split_1 có status success. Nếu failed,
 đọc error và grid.log trong thư mục kết quả của lần kiểm tra.
 
-## 7. Chạy đầy đủ 500 epoch
+## 8. Chạy đầy đủ 500 epoch
 
 Sau khi kiểm tra thành công, dùng lệnh sau với thư mục kết quả riêng:
 
 ```bash
+(
+set -e
+cd /content/syncat_re_copy_git
+python -c "import os; from pathlib import Path; assert os.path.ismount('/content/drive') and Path('/content/drive/MyDrive').is_dir(), 'Drive chua mount; dung lai va thuc hien buoc 6'"
 python -u src/run_approach1_grid.py \
   --Data_folder /content/syncat_re_copy_git/Data/ \
   --datasets suzuki --split_ids 1 \
   --cells comb-none-rn-mlp --encoders dmpnn \
-  --output_dir /content/syncat_re_copy_results/G16_dmpnn_split1_full \
+  --output_dir /content/drive/MyDrive/SynCat_logs/G16_dmpnn_split1_full \
   --epochs 500 --patience 0 --batch_size 16 \
   --emb_dim 384 --layer 2 --dropout 0.1 \
   --attention_layer 2 --num_heads 16 --reaction_combine concat \
@@ -209,6 +274,7 @@ python -u src/run_approach1_grid.py \
   --lr_scheduler multistep --lr_milestones 400 450 --lr_gamma 0.1 \
   --valid_ratio 0.1 --checkpoint_select best_val \
   --mc_dropout_passes 30 --clip_predictions
+)
 ```
 
 - `--patience 0`: chạy đủ ngân sách epoch, vẫn lưu checkpoint tốt nhất theo validation.
@@ -221,18 +287,18 @@ python -u src/run_approach1_grid.py \
 Log của lần đầy đủ:
 
 ```bash
-tail -F /content/syncat_re_copy_results/G16_dmpnn_split1_full/runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/monitor/monitor.log
+tail -F /content/drive/MyDrive/SynCat_logs/G16_dmpnn_split1_full/runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/monitor/monitor.log
 ```
 
 Nếu GPU hết bộ nhớ, dùng `--batch_size 8` và một output_dir mới. Batch size là
 thay đổi tối ưu hóa so với cấu hình server128; không phải phép lặp y hệt.
 
-## 8. Xác nhận kết quả và tải về
+## 9. Xác nhận kết quả đã lưu trên Google Drive
 
 Khi terminal huấn luyện trả lại dấu nhắc, kiểm tra CSV:
 
 ```bash
-python -c "import pandas as pd; p='/content/syncat_re_copy_results/G16_dmpnn_split1_full/approach1_per_split.csv'; d=pd.read_csv(p); print(d[['dataset','split','encoder','cell','status','best_epoch','val_loss','test_r2','test_mae','test_rmse','error']].to_string(index=False))"
+python -c "import pandas as pd; p='/content/drive/MyDrive/SynCat_logs/G16_dmpnn_split1_full/approach1_per_split.csv'; d=pd.read_csv(p); print(d[['dataset','split','encoder','cell','status','best_epoch','val_loss','test_r2','test_mae','test_rmse','error']].to_string(index=False))"
 ```
 
 Phải có đúng một dòng: suzuki / split_1 / dmpnn / comb-none-rn-mlp với status
@@ -241,19 +307,49 @@ success. best_epoch là chỉ số epoch từ0. MAE/RMSE dùng thang yield0–1;
 từng thí nghiệm, vì vậy chỉ thấy tiến trình kết thúc chưa đủ để kết luận thành
 công; hãy đọc cột status/error. Chi tiết lỗi nằm trong grid.log.
 
-Thư mục `runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/` chứa model.pt, monitor/ và
-images/. CSV tổng hợp chứa cả kết quả MC+clip và các cột test_*_det cho đánh giá
-deterministic không clip. Grid runner không xuất CSV dự đoán từng mẫu.
+Trong trình duyệt Google Drive, mở **My Drive -> SynCat_logs**. Cấu trúc kết quả:
 
-Trong VS Code, mở thanh Colab -> Contents và tải về checkpoint, CSV hoặc các
-file kết quả cần giữ bằng Download. Không bắt buộc đóng gói ZIP. Các đường dẫn
-/content trong quy trình này là ổ đĩa runtime; tải kết quả về để giữ bản riêng.
-Mỗi lần chạy mới nên dùng output_dir mới. Lần chạy thành công
-khớp cấu hình có thể bị bỏ qua khi dùng lại thư mục; lần chạy chưa thành công
-có thể bị khởi động lại từ đầu. Không có bảo đảm tiếp tục chính xác trạng thái
-optimizer từ checkpoint khi runtime bị ngắt.
+```text
+My Drive/SynCat_logs/
+  G16_dmpnn_split1_check/
+  G16_dmpnn_split1_full/
+    grid.log
+    approach1_per_split.csv
+    approach1_summary.csv
+    runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/
+      model.pt
+      monitor/monitor.log
+      monitor/history.json
+      images/
+```
 
-## 9. Đồng bộ thay đổi bằng Git
+| File | Thời điểm tự động lưu bằng code cũ |
+| --- | --- |
+| `model.pt` | Khi validation loss cải thiện, giữ checkpoint tốt nhất |
+| `monitor/history.json` | Sau mỗi epoch hoàn tất |
+| `monitor/monitor.log`, `grid.log` | Trong quá trình chạy |
+| Biểu đồ trong `images/` | Sau mỗi epoch và khi đánh giá cuối |
+| `approach1_per_split.csv`, `approach1_summary.csv` | Sau khi thí nghiệm và đánh giá kết thúc |
+
+Tất cả các file trên theo `--output_dir`, nên đổi tham số này sang Drive là đủ.
+Code cũ không tự tạo `run_config.json` hoặc tên thư mục theo thời gian. Trong
+khi đang train, CSV test cuối có thể chưa xuất hiện; xem history.json và log.
+CSV cuối chứa cả kết quả MC+clip và các cột test_*_det cho đánh giá deterministic
+không clip. Grid runner không xuất CSV dự đoán từng mẫu.
+
+Có thể tải một bản riêng về máy bằng Download trong Google Drive hoặc thanh
+Colab -> Contents. Source và dữ liệu đọc từ `/content/syncat_re_copy_git` là dữ
+liệu trên runtime; chỉ phần đầu ra trong Drive đã mount được lưu trên Drive.
+Việc ghi và đồng bộ Drive vẫn phụ thuộc kết nối/quota; không bảo đảm giữ được
+lần ghi đang dở nếu runtime bị hủy đột ngột.
+
+Mỗi thí nghiệm mới nên dùng output_dir mới, ví dụ đổi `_full` thành `_full_run2`
+trong lệnh chạy và các lệnh xem log/CSV tương ứng. Lần chạy thành công khớp cấu
+hình có thể bị bỏ qua khi dùng lại thư mục; chạy lại thí nghiệm chưa thành công
+có thể xóa checkpoint cũ để bắt đầu từ đầu. Lưu checkpoint không đồng nghĩa với
+resume đầy đủ: code hiện chưa khôi phục trọn vẹn optimizer/RNG khi bị ngắt.
+
+## 10. Đồng bộ thay đổi bằng Git
 
 Sau khi sửa mã trên Windows, commit các file cần thiết trên branch `colab`, rồi
 push branch đó lên GitHub. Trên Colab, khi không có job đang chạy, cập nhật:
@@ -270,99 +366,17 @@ trên máy Colab. Đặt log/checkpoint ngoài thư mục source như các lện
 thư mục Git dễ giữ sạch. Sparse checkout chỉ giới hạn thư mục được tải, không
 tự đồng bộ file sửa ở Windows.
 
-## 10. Tự động lưu checkpoint và kết quả vào Google Drive đã mount
+## 11. Kết thúc phiên Colab sau khi lưu kết quả
 
-Với Drive đã được mount sẵn, có thể chạy toàn bộ bằng terminal và lưu trực tiếp
-lên Drive. Git dùng để đồng bộ mã nguồn; các file kết quả được lưu vào Drive.
+Chờ Python chạy xong, kiểm tra status/CSV và xác nhận các file đã xuất hiện
+trong Google Drive. Nếu muốn dừng sớm, nhấn Ctrl+C trong terminal huấn luyện;
+chỉ các file đã ghi hoàn tất đến thời điểm đó có thể được giữ.
 
-Sau khi cập nhật branch `colab` trên máy Colab, chạy:
+Trong VS Code, nhấn Ctrl+Shift+P -> Colab: Remove Server -> chọn đúng máy GPU và
+xác nhận nếu được hỏi. Chỉ đóng terminal hoặc VS Code không xác nhận rằng máy
+GPU đã dừng. Với runtime mới, kết nối lại và kiểm tra mount Drive trước khi
+chạy thí nghiệm tiếp theo.
 
-```bash
-cd /content/syncat_re_copy_git
-python colab/run_g16_drive.py --epochs 2 --mc-passes 3
-```
-
-Nếu trước đây bạn clone bằng sparse checkout chỉ có `src` và dữ liệu, sau khi
-pull bản mới hãy thêm thư mục script trước khi chạy lệnh trên:
-
-```bash
-git sparse-checkout add colab
-```
-
-Đây là lần kiểm tra hai epoch trên đúng split_1 và đúng kiến trúc G16/D-MPNN.
-Lệnh đầy đủ:
-
-```bash
-python colab/run_g16_drive.py --epochs 500 --batch-size 16 --mc-passes 30
-```
-
-File này gọi lại `src/run_approach1_grid.py` với cấu hình G16/dmpnn/split_1,
-validation riêng và `best_val`; không tạo một vòng huấn luyện khác. Trước khi
-chạy, nó kiểm tra GPU, các NPZ và Drive thực sự đã mount tại `/content/drive`.
-Nếu Drive chưa mount, nó dừng trước khi tạo thư mục kết quả, tránh ghi nhầm vào
-ổ đĩa tạm dưới đường dẫn có tên giống Drive.
-
-Mỗi lần chạy có một thư mục mới, ví dụ:
-
-```text
-My Drive/
-  SynCat_runs/
-    G16_dmpnn_split1_<thời điểm>_<mã riêng>/
-      run_config.json
-      approach1_per_split.csv
-      approach1_summary.csv
-      grid.log
-      runs/dmpnn/suzuki/split_1/comb-none-rn-mlp/
-        model.pt
-        monitor/monitor.log
-        monitor/history.json
-        images/
-```
-
-Terminal in ra đường dẫn thực tế của lần chạy và file monitor.log để bạn xem
-tiến trình. Có thể chọn thư mục Drive khác:
-
-```bash
-python colab/run_g16_drive.py \
-  --save-root /content/drive/MyDrive/MyExperiments \
-  --epochs 500
-```
-
-`--save-root` phải nằm trong Drive đã mount. Tham số này cũng hỗ trợ đường dẫn
-Shared Drive trong `/content/drive`. Không cần ZIP hoặc thao tác Download sau
-mỗi epoch; chương trình ghi trực tiếp vào thư mục Drive đã chọn.
-
-### Các file được tự động lưu khi nào?
-
-| File | Thời điểm ghi |
-| --- | --- |
-| `model.pt` | Khi validation loss cải thiện; giữ checkpoint tốt nhất |
-| `monitor/history.json` | Cuối mỗi epoch hoàn tất |
-| `monitor/monitor.log` | Trong quá trình huấn luyện và đánh giá |
-| Các biểu đồ trong `images/` | Sau mỗi epoch và khi đánh giá cuối |
-| `approach1_per_split.csv`, `approach1_summary.csv` | Sau khi thí nghiệm và đánh giá kết thúc |
-| `run_config.json` | Trước khi bắt đầu huấn luyện |
-
-Checkpoint và lịch sử được ghi vào file tạm cùng thư mục rồi mới thay thế file
-đích. Nếu ghi thất bại trước khi thay thế, file hoàn chỉnh trước đó được giữ
-lại. Đây là biện pháp giảm rủi ro ghi dở; đồng bộ từ filesystem Drive lên dịch
-vụ lưu trữ vẫn phụ thuộc Drive và kết nối. Nếu runtime bị hủy ngay giữa lúc ghi,
-không bảo đảm giữ được thay đổi mới nhất chưa hoàn thành.
-
-Nếu đang huấn luyện bằng lệnh cũ với output_dir trên `/content`, việc chạy lệnh
-trên sẽ tạo một thí nghiệm mới; nó không chuyển thư mục đích của tiến trình đang
-chạy. Chỉ dùng lệnh mới cho lần chạy tiếp theo, hoặc sao chép các file đã lưu
-của lần chạy hiện tại sang Drive trước khi dừng runtime.
-
-**Lưu checkpoint và tiếp tục huấn luyện là hai việc khác nhau.** Hiện `model.pt`
-giữ model tốt nhất, cấu hình, scheduler và target scaler; chưa có đầy đủ trạng
-thái Adam/RNG để tiếp tục chính xác từ epoch đang dở. Runner tạo thư mục mới để
-giữ kết quả cũ; không tự resume. Các file đã ghi hoàn tất trên Drive vẫn có thể
-được dùng để đánh giá/dự đoán sau khi Colab ngắt phiên. Trong khi đang train,
-CSV test cuối có thể chưa tồn tại; hãy xem history.json và monitor.log.
-
-Để chỉ xem lệnh sẽ chạy, không tạo thư mục hoặc bắt đầu training:
-
-```bash
-python colab/run_g16_drive.py --dry-run
-```
+Nguồn:
+- [Mount và quản lý server trong VS Code](https://github.com/googlecolab/colab-vscode/wiki/User-Guide).
+- [Google Colab FAQ về Drive và runtime](https://research.google.com/colaboratory/faq.html).

@@ -1,6 +1,9 @@
 import argparse
+import json
 import os
 import sys
+import pandas as pd
+from artifact_io import atomic_output_path
 from prepare_data import prepare_data, SPLIT_STRATEGIES
 from finetune import finetune
 from model import (
@@ -188,6 +191,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="clip the final test predictions to [0, 100] for percent targets "
         "or [0, 1] for fraction targets",
     )
+    parser.add_argument(
+        "--save_last_state",
+        action="store_true",
+        help="also save the latest training state (model, optimizer, scheduler, "
+        "history) to <model_name>_last.pt after every epoch, and resume from it "
+        "when the same run is started again, e.g. after a Colab disconnect "
+        "(single GPU only)",
+    )
+    parser.add_argument(
+        "--allow_tf32",
+        action="store_true",
+        help="allow TensorFloat-32 matrix multiplication on Ampere or newer GPUs "
+        "(A100, L4): much faster, slightly less precise; no effect on CPU or T4",
+    )
     parser.add_argument("--monitor_folder", type=str, default="../Data/monitor/")
     parser.add_argument("--image_folder", type=str, default="../Image/")
     parser.add_argument("--Data_folder", type=str, default="../Data/")
@@ -232,6 +249,28 @@ def build_parser() -> argparse.ArgumentParser:
         "(each random_split_<id>.tsv is already a random permutation), 'shuffle' otherwise",
     )
     parser.add_argument(
+        "--max_reactants",
+        type=int,
+        default=None,
+        help="when preparing data, drop reactions with more than this many molecules "
+        "left of '>>' (default: keep all). Pair tokens and relation-network pooling "
+        "grow quickly with this count, e.g. USPTO lists up to 58 molecules",
+    )
+    parser.add_argument(
+        "--max_products",
+        type=int,
+        default=None,
+        help="when preparing data, drop reactions with more than this many product "
+        "molecules (default: keep all)",
+    )
+    parser.add_argument(
+        "--prepare_workers",
+        type=int,
+        default=1,
+        help="processes that featurize reactions when preparing data (default 1); "
+        "the saved files are identical for any number",
+    )
+    parser.add_argument(
         "--patience",
         type=int,
         default=0,
@@ -268,7 +307,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--drop_invalid_rows",
         action="store_true",
-        help="drop rows with missing/invalid reactions or targets instead of failing",
+        help="drop rows with missing/invalid reactions or targets instead of failing; "
+        "when preparing a single file, also drop reactions with a molecule that "
+        "RDKit cannot parse",
     )
     parser.add_argument(
         "--overwrite",
@@ -291,6 +332,57 @@ def build_parser() -> argparse.ArgumentParser:
         help="replace existing experiment result files",
     )
     return parser
+
+
+PREPARED_FILES = ("train.npz", "valid.npz", "test.npz")
+
+
+def npz_folder_is_complete(npz_folder: str) -> bool:
+    """True when train/valid/test.npz all exist, so preparation can be skipped."""
+    return all(os.path.isfile(os.path.join(npz_folder, name)) for name in PREPARED_FILES)
+
+
+def save_run_outputs(args, result: dict) -> None:
+    """
+    Writes the outcome of a single run next to its monitor log:
+
+    - results.json: selected epoch, validation/test metrics (headline and
+      deterministic), subset sizes, runtimes and the run's settings;
+    - test_predictions.csv: one row per test reaction with the reaction SMILES
+      (when available), the true yield, the headline prediction and the
+      deterministic prediction, in the original yield units.
+    """
+    summary = {
+        key: result.get(key)
+        for key in (
+            "best_epoch",
+            "val_loss",
+            "val_metrics",
+            "test_metrics",
+            "test_metrics_det",
+            "n_train",
+            "n_valid",
+            "n_test",
+            "train_runtime_sec",
+            "eval_runtime_sec",
+        )
+    }
+    summary["settings"] = vars(args)
+    with atomic_output_path(os.path.join(args.monitor_folder, "results.json")) as path:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2, default=str)
+
+    columns = {}
+    if result.get("test_rsmis") is not None:
+        columns["rsmi"] = result["test_rsmis"]
+    columns["y_true"] = result["test_labels"]
+    columns["y_pred"] = result["test_preds"]
+    if result.get("test_preds_det") is not None:
+        columns["y_pred_det"] = result["test_preds_det"]
+    with atomic_output_path(
+        os.path.join(args.monitor_folder, "test_predictions.csv")
+    ) as path:
+        pd.DataFrame(columns).to_csv(path, index=False)
 
 
 if __name__ == "__main__":
@@ -320,16 +412,15 @@ if __name__ == "__main__":
     set_seed(args.seed)
 
     npz_folder = args.Data_folder + args.npz_folder + "/"
-    if not os.path.exists(npz_folder):
-        os.makedirs(npz_folder)
-    for dirpath, dirnames, files in os.walk(npz_folder):
-        if files:
-            logger.info("Already exist files in {}".format(dirpath))
-        else:
-            prepare_data(args)
+    os.makedirs(npz_folder, exist_ok=True)
+    if npz_folder_is_complete(npz_folder):
+        logger.info("Already exist files in {}".format(npz_folder))
+    else:
+        # (Re)builds all three files, so an interrupted preparation is redone.
+        prepare_data(args)
 
     if args.prepare_only:
         logger.info("--- prepared %s; stopping before training" % npz_folder)
         sys.exit(0)
 
-    finetune(args)
+    save_run_outputs(args, finetune(args))

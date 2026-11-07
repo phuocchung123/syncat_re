@@ -20,6 +20,44 @@ ringsize_list = [3, 4, 5, 6, 7, 8]
 bond_list = ["SINGLE", "DOUBLE", "TRIPLE", "AROMATIC", "SELF_LOOP"]
 
 
+def _count_index(values: List[int], value: int) -> int:
+    """
+    Position of `value` in a count list (charge, degree, hydrogens, valence).
+
+    A count outside the list uses the largest (or most negative) listed entry.
+    `add_mol` folds those entries into its open-ended buckets (charge >= 2 or
+    <= -2, degree >= 6, hydrogens >= 4, valence >= 6), so such an atom gets the
+    features of the largest listed count instead of raising ValueError. Counts
+    inside the list keep their position.
+    """
+    if value in values:
+        return values.index(value)
+    return values.index(max(values) if value > 0 else min(values))
+
+
+def _hybridization_index(atom: Atom) -> int:
+    """
+    Position of the atom's hybridization. Types missing from the list (such as
+    OTHER, or SP2D in newer RDKit versions) use UNSPECIFIED, which has no
+    feature column, instead of raising ValueError.
+    """
+    name = str(atom.GetHybridization())
+    if name not in hybridization_list:
+        name = "UNSPECIFIED"
+    return hybridization_list.index(name)
+
+
+def _bond_type_index(bond: Bond) -> int:
+    """
+    Position of the bond type. Types missing from the list (such as DATIVE)
+    are treated as SINGLE bonds instead of raising ValueError.
+    """
+    name = str(bond.GetBondType())
+    if name not in bond_list:
+        name = "SINGLE"
+    return bond_list.index(name)
+
+
 def _DA(mol: Mol) -> Tuple[List, List]:
     """
     Identifies donor and acceptor atoms within a molecule.
@@ -36,12 +74,16 @@ def _DA(mol: Mol) -> Tuple[List, List]:
         - The first list contains indices of donor atoms.
         - The second list contains indices of acceptor atoms.
     """
-    D_list, A_list = [], []
-    for feat in chem_feature_factory.GetFeaturesForMol(mol):
-        if feat.GetFamily() == "Donor":
-            D_list.append(feat.GetAtomIds()[0])
-        if feat.GetFamily() == "Acceptor":
-            A_list.append(feat.GetAtomIds()[0])
+    # Only these two families are used, so only they are searched: the same
+    # atoms in the same order as filtering the full feature list, ~20x faster.
+    D_list = [
+        feat.GetAtomIds()[0]
+        for feat in chem_feature_factory.GetFeaturesForMol(mol, includeOnly="Donor")
+    ]
+    A_list = [
+        feat.GetAtomIds()[0]
+        for feat in chem_feature_factory.GetFeaturesForMol(mol, includeOnly="Acceptor")
+    ]
 
     return D_list, A_list
 
@@ -124,22 +166,22 @@ def add_mol(mol_dict, mol):
     D_list, A_list = _DA(mol)
     atom_fea1 = np.eye(118, dtype=bool)[[a.GetAtomicNum() for a in mol.GetAtoms()]]
     atom_fea2 = np.eye(len(charge_list), dtype=bool)[
-        [charge_list.index(a.GetFormalCharge()) for a in mol.GetAtoms()]
+        [_count_index(charge_list, a.GetFormalCharge()) for a in mol.GetAtoms()]
     ][:, :-1]
     atom_fea3 = np.eye(len(degree_list), dtype=bool)[
-        [degree_list.index(a.GetDegree()) for a in mol.GetAtoms()]
+        [_count_index(degree_list, a.GetDegree()) for a in mol.GetAtoms()]
     ][:, :-1]
     atom_fea4 = np.eye(len(hybridization_list), dtype=bool)[
-        [hybridization_list.index(str(a.GetHybridization())) for a in mol.GetAtoms()]
+        [_hybridization_index(a) for a in mol.GetAtoms()]
     ][:, :-2]
     atom_fea5 = np.eye(len(hydrogen_list), dtype=bool)[
         [
-            hydrogen_list.index(a.GetTotalNumHs(includeNeighbors=True))
+            _count_index(hydrogen_list, a.GetTotalNumHs(includeNeighbors=True))
             for a in mol.GetAtoms()
         ]
     ][:, :-1]
     atom_fea6 = np.eye(len(valence_list), dtype=bool)[
-        [valence_list.index(a.GetTotalValence()) for a in mol.GetAtoms()]
+        [_count_index(valence_list, a.GetTotalValence()) for a in mol.GetAtoms()]
     ][:, :-1]
     atom_fea7 = np.array(
         [[(j in D_list), (j in A_list)] for j in range(mol.GetNumAtoms())],
@@ -191,7 +233,7 @@ def add_mol(mol_dict, mol):
 
     if n_edge > 0:
         bond_fea1 = np.eye(len(bond_list), dtype=bool)[
-            [bond_list.index(str(b.GetBondType())) for b in mol.GetBonds()]
+            [_bond_type_index(b) for b in mol.GetBonds()]
         ]
         bond_fea2 = np.array([_stereochemistry(b) for b in mol.GetBonds()], dtype=bool)
         bond_fea3 = np.array(
@@ -231,7 +273,9 @@ def add_dummy(mol_dict: Dict[str, list]) -> Dict[str, list]:
     """
     n_node = 1
     n_edge = 0
-    node_attr = np.zeros((1, 155))
+    # bool like real molecules: a float row would turn the whole slot's node
+    # array into float64 when it is stacked (8x the memory on large datasets)
+    node_attr = np.zeros((1, 155), dtype=bool)
     mol_dict["n_node"].append(n_node)
     mol_dict["n_edge"].append(n_edge)
     mol_dict["node_attr"].append(node_attr)

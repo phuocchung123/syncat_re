@@ -1,5 +1,6 @@
 import logging
 import os
+import random
 import time
 import numpy as np
 import torch
@@ -183,6 +184,74 @@ def _log_test(epoch, test_loss, test_metrics):
     )
 
 
+def _rng_state() -> dict:
+    """Random-number states, so that a resumed run continues the same sequences."""
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng(state) -> None:
+    """Restores `_rng_state` output; tensors may come back on the GPU from torch.load."""
+    if not state:
+        return
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"].cpu())
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        try:
+            torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+        except (RuntimeError, ValueError):
+            pass  # a different number of GPUs: keep the current CUDA sequences
+
+
+def save_last_state(
+    path,
+    plain_net,
+    optimizer,
+    scheduler,
+    scheduler_type,
+    epochs_completed,
+    best_val_loss,
+    epochs_without_improvement,
+    history,
+    y_mean,
+    y_std,
+    stopped_early=False,
+) -> None:
+    """
+    Replaces the resumable training state written by `--save_last_state` after
+    a completed epoch: the latest weights (not the selected checkpoint), the
+    optimizer and scheduler states, the selection/early-stopping counters, the
+    history and the random-number states.
+    """
+    with atomic_output_path(path) as temporary_path:
+        torch.save(
+            {
+                "epochs_completed": int(epochs_completed),
+                "model_state_dict": plain_net.state_dict(),
+                "model_config": plain_net.config,
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": (
+                    scheduler.state_dict() if scheduler is not None else None
+                ),
+                "scheduler_type": scheduler_type,
+                "best_val_loss": best_val_loss,
+                "epochs_without_improvement": int(epochs_without_improvement),
+                "history": history,
+                "target_scaler": {"mean": y_mean, "std": y_std},
+                "rng": _rng_state(),
+                "stopped_early": bool(stopped_early),
+            },
+            temporary_path,
+        )
+
+
 def train(
     args,
     net,
@@ -198,6 +267,8 @@ def train(
     scheduler_state: dict = None,
     test_loader=None,
     scheduler_type: str = None,
+    last_state_path: str = None,
+    resume_state: dict = None,
 ):
     """
     Trains a neural network for reaction-yield regression, monitors metrics, and saves the best model.
@@ -236,6 +307,13 @@ def train(
     scheduler_type : str, optional
         Scheduler type of the checkpoint that supplied `scheduler_state`; its
         state is only restored into a scheduler of the same type.
+    last_state_path : str, optional
+        When given, the resumable training state is written there after every
+        epoch (see `save_last_state`).
+    resume_state : dict, optional
+        A state written by `save_last_state`; restores the optimizer, history,
+        early-stopping counter and random-number states. The weights, epoch,
+        best validation loss and scheduler state are passed in by the caller.
 
     Returns
     -------
@@ -289,6 +367,16 @@ def train(
     history = init_history()
     patience = getattr(args, "patience", 0)
     epochs_without_improvement = 0
+    if resume_state is not None:
+        if resume_state.get("optimizer_state_dict") is not None:
+            # Loaded after the scheduler is built, so the restored (possibly
+            # already decayed) learning rate is kept.
+            optimizer.load_state_dict(resume_state["optimizer_state_dict"])
+        history = resume_state.get("history") or history
+        epochs_without_improvement = int(
+            resume_state.get("epochs_without_improvement", 0)
+        )
+        _restore_rng(resume_state.get("rng"))
     is_main = is_main_process()
     plain_net = unwrap(net)
 
@@ -321,7 +409,7 @@ def train(
         logger.info(
             "--- training epoch %d, loss %.4f, mae %.4f, rmse %.4f, time elapsed(min) %.2f---"
             % (
-                epoch,
+                epoch + current_epoch,
                 np.mean(train_loss_list),
                 train_metrics["mae"],
                 train_metrics["rmse"],
@@ -337,7 +425,10 @@ def train(
                 args, plain_net, val_loader, device, loss_fn, y_mean, y_std
             )
             _log_validation(
-                epoch, val_loss, val_metrics, optimizer.param_groups[0]["lr"]
+                epoch + current_epoch,
+                val_loss,
+                val_metrics,
+                optimizer.param_groups[0]["lr"],
             )
 
         test_metrics, test_loss = None, None
@@ -345,7 +436,7 @@ def train(
             test_metrics, test_loss = validation(
                 args, plain_net, test_loader, device, loss_fn, y_mean, y_std
             )
-            _log_test(epoch, test_loss, test_metrics)
+            _log_test(epoch + current_epoch, test_loss, test_metrics)
         logger.info("\n" + "*" * 100)
 
         # Once per epoch, on the same validation loss the early stopping watches.
@@ -381,6 +472,21 @@ def train(
         plot_training_history(history, args.image_folder)
 
         stop = patience > 0 and epochs_without_improvement >= patience
+        if last_state_path is not None:
+            save_last_state(
+                last_state_path,
+                plain_net,
+                optimizer,
+                scheduler,
+                scheduler_kind,
+                epoch + current_epoch + 1,
+                best_val_loss,
+                epochs_without_improvement,
+                history,
+                y_mean,
+                y_std,
+                stopped_early=stop,
+            )
         if broadcast_flag(stop, device):
             logger.info(
                 "--- early stopping at epoch %d: val_loss did not improve for %d epochs ---"

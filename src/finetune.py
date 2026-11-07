@@ -138,6 +138,105 @@ def _checkpoint_scheduler_type(checkpoint):
     return checkpoint.get("scheduler_type", "plateau")
 
 
+def last_state_path(model_path: str) -> str:
+    """Where `--save_last_state` keeps the resumable state: model.pt -> model_last.pt."""
+    stem, extension = os.path.splitext(model_path)
+    return stem + "_last" + (extension or ".pt")
+
+
+def _flatten_rsmis(batches) -> list:
+    """Reaction SMILES of an evaluation, in test-set order.
+
+    `validation` collects one entry per batch, each wrapping the batch's list
+    of reaction SMILES (see `collate_reaction_graphs`).
+    """
+    flat = []
+    for batch in batches:
+        for item in batch:
+            if isinstance(item, str):
+                flat.append(item)
+            else:
+                flat.extend(item)
+    return flat
+
+
+def _training_start(args, net, model_path, device, resume, logger):
+    """
+    Where single-GPU training starts: fresh, from `--save_last_state`'s latest
+    epoch, or (legacy) from the selected checkpoint at `model_path`.
+
+    Returns ``(state_path, resume_state, current_epoch, best_val_loss,
+    scheduler_state, scheduler_type)``; the weights are loaded into `net`.
+    """
+    state_path = last_state_path(model_path) if getattr(args, "save_last_state", False) else None
+    if state_path is not None and os.path.exists(state_path):
+        # The latest epoch, not the selected checkpoint: continue exactly where
+        # an interrupted run stopped.
+        state = torch.load(state_path, weights_only=False, map_location=device)
+        _load_checkpoint_safely(net, state, logger)
+        logger.info(
+            "-- TRAINING (resumed from %s after %d completed epochs)"
+            % (state_path, int(state["epochs_completed"]))
+        )
+        return (
+            state_path,
+            state,
+            int(state["epochs_completed"]),
+            state["best_val_loss"],
+            state.get("scheduler_state_dict"),
+            state.get("scheduler_type"),
+        )
+    if not resume:
+        logger.info("-- TRAINING")
+        return state_path, None, 0, 1e10, None, None
+    checkpoint = torch.load(model_path, weights_only=False, map_location=device)
+    _load_checkpoint_safely(net, checkpoint, logger)
+    best_val_loss = checkpoint.get("val_loss")
+    return (
+        state_path,
+        None,
+        checkpoint["epoch"],
+        1e10 if best_val_loss is None else best_val_loss,
+        checkpoint.get("scheduler_state_dict"),
+        _checkpoint_scheduler_type(checkpoint),
+    )
+
+
+def _train_single_gpu(
+    args, net, train_loader, val_loader, test_loader, model_path, device, resume, logger
+):
+    """Trains on one device, resuming when a previous run left a state behind."""
+    (
+        state_path,
+        resume_state,
+        current_epoch,
+        best_val_loss,
+        scheduler_state,
+        scheduler_type,
+    ) = _training_start(args, net, model_path, device, resume, logger)
+    if resume_state is not None and resume_state.get("stopped_early"):
+        logger.info("--- the run already stopped early; skipping training")
+        return
+    train(
+        args,
+        net,
+        train_loader,
+        val_loader,
+        model_path,
+        device,
+        args.epochs - current_epoch,
+        args.lr,
+        args.weight_decay,
+        current_epoch=current_epoch,
+        best_val_loss=best_val_loss,
+        scheduler_state=scheduler_state,
+        test_loader=test_loader,
+        scheduler_type=scheduler_type,
+        last_state_path=state_path,
+        resume_state=resume_state,
+    )
+
+
 def _ddp_train_worker(rank, args, gpus, model_path, resume):
     """
     One DistributedDataParallel training process, pinned to GPU `gpus[rank]`.
@@ -273,6 +372,10 @@ def finetune(args, save_embedding: bool = True) -> dict:
         )
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+        if getattr(args, "allow_tf32", False):
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            logger.info("--- TensorFloat-32 matrix multiplication enabled")
 
     folder = args.Data_folder + args.npz_folder + "/"
     train_set = _training_dataset(args, folder)
@@ -346,6 +449,8 @@ def finetune(args, save_embedding: bool = True) -> dict:
     train_start = time.time()
     resume = os.path.exists(model_path)
     if len(gpus) > 1:
+        if getattr(args, "save_last_state", False):
+            logger.info("--- --save_last_state is single-GPU only; ignored here")
         logger.info("-- TRAINING" + (" (resumed)" if resume else ""))
         set_launch_env()
         mp.spawn(
@@ -357,35 +462,16 @@ def finetune(args, save_embedding: bool = True) -> dict:
         # the workers reconfigured logging in their own processes only
         logger = setup_logging(log_filename=args.monitor_folder + "monitor.log")
     else:
-        net = _build_model(args, node_dim, edge_dim).to(device)
-        current_epoch, best_val_loss = 0, 1e10
-        scheduler_state, scheduler_type = None, None
-        if not resume:
-            logger.info("-- TRAINING")
-        else:
-            checkpoint = torch.load(model_path, weights_only=False, map_location=device)
-            _load_checkpoint_safely(net, checkpoint, logger)
-            current_epoch = checkpoint["epoch"]
-            best_val_loss = checkpoint.get("val_loss")
-            if best_val_loss is None:
-                best_val_loss = 1e10
-            scheduler_state = checkpoint.get("scheduler_state_dict")
-            scheduler_type = _checkpoint_scheduler_type(checkpoint)
-        train(
+        _train_single_gpu(
             args,
-            net,
+            _build_model(args, node_dim, edge_dim).to(device),
             train_loader,
             val_loader,
+            monitor_test_loader,
             model_path,
             device,
-            args.epochs - current_epoch,
-            args.lr,
-            args.weight_decay,
-            current_epoch=current_epoch,
-            best_val_loss=best_val_loss,
-            scheduler_state=scheduler_state,
-            test_loader=monitor_test_loader,
-            scheduler_type=scheduler_type,
+            resume,
+            logger,
         )
 
     train_runtime = time.time() - train_start
@@ -515,6 +601,7 @@ def finetune(args, save_embedding: bool = True) -> dict:
         "test_labels": test_labels,
         "test_preds": test_preds,
         "test_preds_det": test_preds_det,
+        "test_rsmis": _flatten_rsmis(rsmis),
         "n_train": len(train_set),
         "n_valid": 0 if val_set is None else len(val_set),
         "n_test": len(test_set),

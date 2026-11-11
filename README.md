@@ -37,6 +37,11 @@
 
 ## Reaction-Yield Regression
 
+For the **G16-only BH CV comparison** (D-MPNN only, normal and z-score
+targets, 10 CV splits, 20 trainings), use the
+[Colab launcher and setup guide](colab/BH_G16_TARGET_SCALING.md). It keeps
+target modes separate and supports resuming saved training on Drive.
+
 Three datasets are supported. They differ in **where the train/test split comes from** and in **the unit of the target**, which changes the command you run:
 
 | Dataset | File | Target column | Target unit | Split |

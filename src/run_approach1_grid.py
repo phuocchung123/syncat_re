@@ -53,8 +53,9 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
+from artifact_io import atomic_output_path
 from data import ConcatGraphDataset, GraphDataset
-from finetune import _build_model, finetune
+from finetune import _build_model, finetune, last_state_path
 from main_finetune import build_parser
 from model import HEADS, REACTANT_POOLINGS, REACTANT_TOKENS, model
 from multi_gpu import resolve_gpu_ids
@@ -245,12 +246,16 @@ def _prepare_smoke_data(
     suzuki_split: str,
     temp_dir: str,
     datasets: str = "all",
+    include_bh_test: bool = True,
 ) -> Dict[str, str]:
     """Slices small smoke datasets for BH (CV split and test1) and Suzuki."""
     splits = {}
 
     if datasets in ("bh", "all"):
-        for key, split in (("bh", bh_split), ("bh_test", "test1")):
+        bh_tables = [("bh", bh_split)]
+        if include_bh_test:
+            bh_tables.append(("bh_test", "test1"))
+        for key, split in bh_tables:
             src_dir = os.path.join(base_data_folder, "npz", "bh", split)
             dst_dir = os.path.join(temp_dir, "bh", split)
             os.makedirs(dst_dir, exist_ok=True)
@@ -350,6 +355,37 @@ def _new_row(
     }
 
 
+def _prepare_cell_artifacts(base_args, expected, run_dir):
+    """Keep a matching interrupted run's best/latest pair, or reset both."""
+    os.makedirs(run_dir, exist_ok=True)
+    checkpoint_file = os.path.join(run_dir, "model.pt")
+    state_file = last_state_path(checkpoint_file)
+    config_file = os.path.join(run_dir, "run_config.json")
+    try:
+        with open(config_file, "r", encoding="utf-8") as handle:
+            saved_config = json.load(handle)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        saved_config = None
+
+    resume = (
+        getattr(base_args, "save_last_state", False)
+        and not getattr(base_args, "rerun_successful", False)
+        and saved_config == expected
+        and os.path.isfile(checkpoint_file)
+        and os.path.isfile(state_file)
+    )
+    if not resume:
+        for path in (checkpoint_file, state_file):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+    with atomic_output_path(config_file) as temporary_path:
+        with open(temporary_path, "w", encoding="utf-8") as handle:
+            json.dump(expected, handle, indent=2)
+    return checkpoint_file
+
+
 def run_cell(
     base_args: argparse.Namespace,
     dataset_name: str,
@@ -364,10 +400,6 @@ def run_cell(
     """Runs a single cell of the experiment grid."""
     row = _new_row(base_args, dataset_name, split_name, split_kind, cell)
 
-    checkpoint_file = os.path.join(run_dir, "model.pt")
-    if os.path.exists(checkpoint_file):
-        os.remove(checkpoint_file)
-
     run_opts = copy.copy(base_args)
     run_opts.reactant_tokens = cell["reactant_tokens"]
     run_opts.reactant_pooling = cell["reactant_pooling"]
@@ -380,10 +412,6 @@ def run_cell(
     run_opts.Data_folder = os.path.dirname(os.path.abspath(npz_dir)) + os.sep
     run_opts.npz_folder = os.path.basename(os.path.abspath(npz_dir))
 
-    os.makedirs(run_opts.monitor_folder, exist_ok=True)
-    os.makedirs(run_opts.image_folder, exist_ok=True)
-
-    set_seed(run_opts.seed)
     logger.info(
         "=== RUNNING: dataset=%s split=%s kind=%s encoder=%s cell=%s "
         "(tokens=%s, attention_on=%s, pooling=%s, head=%s) ==="
@@ -400,14 +428,15 @@ def run_cell(
         )
     )
 
-    if device.type == "cuda":
-        # PyTorch <= 2.0 only knows a device's peak stats once the caching
-        # allocator has been initialised for it; a tiny allocation does that
-        # (otherwise reset_peak_memory_stats raises "did you call init?").
-        torch.empty(1, device=device)
-        torch.cuda.reset_peak_memory_stats(device)
-
     try:
+        checkpoint_file = _prepare_cell_artifacts(base_args, row, run_dir)
+        os.makedirs(run_opts.monitor_folder, exist_ok=True)
+        os.makedirs(run_opts.image_folder, exist_ok=True)
+        set_seed(run_opts.seed)
+        if device.type == "cuda":
+            # Older Torch versions need an initialized allocator for peak stats.
+            torch.empty(1, device=device)
+            torch.cuda.reset_peak_memory_stats(device)
         try:
             result = finetune(run_opts, save_embedding=False)
         finally:
@@ -796,12 +825,18 @@ def _configure_smoke(args, active_cells, logger):
     """Creates tiny smoke data and shrinks the run; returns (temp_dir, splits, cells)."""
     logger.info("Setting up smoke test configuration...")
     temp_dir_obj = tempfile.TemporaryDirectory()
+    include_bh_test = (
+        any(name.startswith("test") for name in args.bh_splits)
+        if args.bh_splits is not None
+        else bool(args.test_ids)
+    )
     temp_splits = _prepare_smoke_data(
         args.Data_folder,
         "fullcv01_split70",
         "split_0",
         temp_dir_obj.name,
         datasets=args.datasets,
+        include_bh_test=include_bh_test,
     )
     # Override parameters for fast smoke execution. Keep a user-requested
     # shorter run (--epochs 1) in the light profile.

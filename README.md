@@ -447,6 +447,58 @@ python main_finetune.py --stage train --gpus 0 1 --epochs 100 --patience 10
 python run_splits_sequential.py --gpus 0 1 --epochs 100 --patience 10
 ```
 
+## Role-Aware Molecular Interaction Network (`role_aware1`)
+
+The `role_aware1` branch adds a modular, AAM-free **Role-Aware Molecular Interaction Network** alongside the existing SynCat workflow (preserving 100% backward compatibility with `main_finetune.py`, `model.py`, and `run_approach1_grid.py`).
+
+### Modules (`src/`)
+
+- `role_assignment.py`: unified 11-role `ChemicalRole` vocabulary (`0=PAD .. 10=UNKNOWN`), canonical symmetric unordered `role_pair_id` (`0..55`), deterministic RDKit structural assigners (`BHRoleAssigner`, `SuzukiRoleAssigner`, `GenericRoleAssigner`), dataset role audit, BH OOD shared-additive overlap detector, and role-control transforms (`C2` shared role, `C3` fixed permuted roles).
+- `role_embeddings.py`: `none` (R0), `add` (R1), `concat` (R2), and identity-initialized `film` (R3).
+- `role_interactions.py`: `none` (C4), `shared_rn` (I0), `role_mlp` (I1), `bilinear` (`shared` / `residual`, optional `--role-pair-gating`, exact sum-before-projection, I2), `role_attention` (I3), and `heterogeneous` (I4), plus role-pair ablation masks (`C5–C7`) and strictly masked pair diagnostics.
+- `role_aware.py`: `RoleAwareYieldModel` reusing `DMPNN` / `GIN` with `latent_mlp` (H1) or `additive_scalar` (H2) prediction heads.
+- `run_role_aware.py`, `run_role_aware_grid.py`, `analyze_role_aware.py`: single-run CLI, controlled multi-seed Stages A–D orchestrator (with BH OOD 1-row overlap removal and 3-fold grouped-by-additive / random inner CV), and publication-ready analysis/plotting script.
+
+### Example Commands (run from `src/`)
+
+```bash
+# 1. Fast CPU smoke test across BH OOD Test 3, BH random CV01, and Suzuki split_0
+python run_role_aware_grid.py --smoke --experiments smoke_core \
+  --datasets all --data-folder ../Data \
+  --out ../logs/role_aware/smoke --device cpu
+
+# 2. Analyze smoke outputs and generate figures + summary report
+python analyze_role_aware.py \
+  --grid-dir ../logs/role_aware/smoke \
+  --out ../logs/role_aware/analysis/smoke
+
+# 3. Single run: FiLM + gated low-rank bilinear (rank 32) on BH OOD Test 3 grouped fold 0
+python run_role_aware.py \
+  --dataset bh_ood --input ../Data/npz/bh/test3 --split-name test3 \
+  --out ../logs/role_aware/validation/E7_shared_test3_f0_s42 \
+  --experiment-id E7_shared --encoder dmpnn --hidden 384 --depth 2 --dropout 0.1 \
+  --role-embedding film --role-dim 32 \
+  --interaction bilinear --bilinear-mode shared --interaction-rank 32 --role-pair-gating \
+  --pooling role_aware --prediction-head latent_mlp \
+  --epochs 500 --batch-size 128 --lr 1e-3 --weight-decay 1e-5 \
+  --fold 0 --seed 42 --mc-passes 30 --save-diagnostics --device 0
+
+# 4. Stage A validation grid (E0–E4, 3 grouped folds x 3 paired seeds on BH OOD Tests 1–4)
+python run_role_aware_grid.py \
+  --experiments stage_a --datasets bh_ood --bh-test-ids 1 2 3 4 \
+  --folds 0 1 2 --seeds 42 43 44 --data-folder ../Data \
+  --out ../logs/role_aware/validation/stage_a_bh_ood \
+  --save-diagnostics --resume --device 0
+
+# 5. Stage B validation grid (E5, E6_shared, E6, E7_shared, E7) using Stage A winner R*
+python run_role_aware_grid.py \
+  --experiments stage_b --selected-role-embedding film \
+  --datasets bh_ood --bh-test-ids 1 2 3 4 \
+  --folds 0 1 2 --seeds 42 43 44 --data-folder ../Data \
+  --out ../logs/role_aware/validation/stage_b_bh_ood \
+  --save-diagnostics --resume --device 0
+```
+
 ## Setting Up Your Development Environment
 
 Before you start, ensure your local development environment is set up correctly. Pull the latest version of the `main` branch to start with the most recent stable code.

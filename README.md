@@ -37,6 +37,75 @@
 
 ## Reaction-Yield Regression
 
+### Matched-reaction yield differences
+
+The optional [difference model](src/diff_yield.py) learns how the yield changes
+when one input molecule changes. Run these examples **from the repository root**.
+The first is a CPU smoke check on an inner validation fold of BH Test 3.
+
+```bash
+python src/run_diff_yield.py Data/raw/BH/Test3.csv --out logs/diff/bh-smoke --epochs 1 --hidden 16 --mc-passes 2
+python src/run_diff_yield.py Data/raw/BH/FullCV_01.csv --out logs/diff/bh-cv01 --fold 0 --seed 42
+python src/run_diff_yield.py Data/raw/suzuki/random_split_0.tsv --out logs/diff/sm-0 --fold 0 --seed 42
+```
+
+Each invocation needs a fresh output directory. The default is CPU. Use
+`--device cuda` on a GPU. Each run fits a new model from the raw split file.
+No NPZ preparation or pre-existing weights are required.
+
+**Split rules.** The default is inner fold 0 of three. Repeat with `--fold 1`
+and `--fold 2` and paired training seeds in separate directories. BH Test files
+exclude training rows containing an outer test additive. The original test rows
+stay fixed. Inner folds hold out whole additives in round-robin order over
+sorted canonical SMILES. BH FullCV uses `split_70` and Suzuki takes the first
+70% in file order. Both use shuffled three-fold validation within the training
+pool with fixed split seed 42. Only use `--final-test` in place of `--fold`
+after freezing the recipe. It refits on the full eligible pool and scores the
+outer test. Use the same exclusions for any comparator.
+
+**Matching.** For BH, keep the first five inputs in dataset order and the
+product fixed, varying the sixth input (additive). For Suzuki, keep the
+product fixed and replace exactly one component in the reactant multiset.
+This tests structural substitutions without assigning chemical roles in
+Suzuki. Both require one product. The runner rejects duplicate reactions and
+training sets without pairs.
+
+**Learning.** A shared D-MPNN encodes the distinct molecules in the training
+pool. The difference head sees the unchanged components, product and two
+alternatives. Half the difference of the two orderings gives a signed
+correction that reverses when the alternatives swap. Each epoch visits every
+direct target and samples the same number of unordered training pairs uniformly
+with replacement. Both MSE terms have weight one. Target scaling uses the fit
+rows only. The last epoch supplies the model (defaults of 500 epochs, width
+128, batch size 128). This is an experimental architecture with its own
+direct head. Compare it separately with G16 on identical partitions.
+
+**Prediction.** Average each matched training yield plus its predicted
+correction. With no match, use the direct head. `pred` averages 30 dropout
+passes and clips to 0–100 for BH or 0–1 for Suzuki. Set `--mc-passes 0` for
+clipped deterministic predictions. Compare the unclipped `pred_det` with
+`mean_only` (same references with zero correction) and `direct_det`.
+Unmatched rows use the direct estimate in all three deterministic columns.
+
+The run writes `loss.csv`, `predictions.csv` with zero-based row indices and
+reference counts, `summary.json` with split membership and metrics, and
+`model.pt`. The checkpoint **contains training structures and yields** to
+support prediction on unlabeled queries. Treat it as training data.
+
+```python
+# From src/, using the smoke checkpoint above
+from diff_yield import Reaction
+from run_diff_yield import Predictor
+
+predictor = Predictor.load("../logs/diff/bh-smoke/model.pt")
+
+def predict_yields(reaction_smiles):
+    queries = [Reaction.parse(s, predictor.dataset) for s in reaction_smiles]
+    return predictor.predict(queries)
+```
+
+### Existing regression workflows
+
 For the **G16-only BH CV comparison** (D-MPNN only, normal and z-score
 targets, 10 CV splits, 20 trainings), use the
 [Colab launcher and setup guide](colab/BH_G16_TARGET_SCALING.md). It keeps

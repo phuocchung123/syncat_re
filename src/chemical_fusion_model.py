@@ -1,0 +1,418 @@
+"""G16 reaction-yield model with optional molecule-level chemical feature fusion.
+
+Reuses SynCat's existing ``DMPNN`` / ``GIN`` encoders and ``RelationPooling``
+from ``src/model.py`` directly, preserving G16's attribute names (``gnn``,
+``reactant_pool``, ``regressor``), hidden width (384), depth (2), pair-sum
+token expansion, relation network pooling, masked-mean product pooling,
+concatenated reaction representation, and 2-layer MLP regression head.
+
+When all chemical branches are disabled (``M0``), ``self.fusion`` is ``None``
+and the model is architecturally and numerically equivalent to ``src/model.py``
+G16 while eliminating per-forward ``.tolist()`` GPU-to-CPU synchronization.
+"""
+
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+
+from chemical_features import (
+    ChemicalFeatureConfig,
+    DEFAULT_MORGAN_CHIRALITY,
+    DEFAULT_MORGAN_DIM,
+    DEFAULT_MORGAN_RADIUS,
+    ELECTRONIC_RAW_DIM,
+    PHYSCHEM_RAW_DIM,
+)
+from chemical_fusion import ChemicalResidualFusion
+from dmpnn import DMPNN
+from gin import GIN
+from model import ENCODERS, REACTION_COMBINE_DIMS, RelationPooling
+
+EXPERIMENT_CONFIGS: Dict[str, Dict[str, Any]] = {
+    # Stage A — Single-branch ablations + matched baseline
+    "M0": {"stage": "A", "use_morgan": False, "use_physchem": False, "use_electronic": False},
+    "M1": {"stage": "A", "use_morgan": True, "use_physchem": False, "use_electronic": False},
+    "M2": {"stage": "A", "use_morgan": False, "use_physchem": True, "use_electronic": False},
+    "M3": {"stage": "A", "use_morgan": False, "use_physchem": False, "use_electronic": True},
+    # Stage B — Multi-branch combinations
+    "M4": {"stage": "B", "use_morgan": True, "use_physchem": True, "use_electronic": False},
+    "M5": {"stage": "B", "use_morgan": True, "use_physchem": False, "use_electronic": True},
+    "M6": {"stage": "B", "use_morgan": False, "use_physchem": True, "use_electronic": True},
+    "M7": {"stage": "B", "use_morgan": True, "use_physchem": True, "use_electronic": True},
+}
+
+STAGE_CONFIGS: Dict[str, Tuple[str, ...]] = {
+    "stage_a": ("M0", "M1", "M2", "M3"),
+    "stage_b": ("M4", "M5", "M6", "M7"),
+}
+
+
+@dataclass
+class ChemicalFusionConfig:
+    """Complete serializable configuration for ``ChemicalFusionG16Model``."""
+
+    experiment_id: str = "M0"
+    node_in_feats: int = 155
+    edge_in_feats: int = 9
+    encoder: str = "dmpnn"
+    num_layer: int = 2
+    emb_dim: int = 384
+    drop_ratio: float = 0.1
+    reaction_combine: str = "concat"
+    reactant_tokens: str = "comb"
+    reactant_pooling: str = "rn"
+    head: str = "mlp"
+    use_morgan: bool = False
+    use_physchem: bool = False
+    use_electronic: bool = False
+    morgan_dim: int = DEFAULT_MORGAN_DIM
+    morgan_hidden: int = 128
+    morgan_radius: int = DEFAULT_MORGAN_RADIUS
+    morgan_include_chirality: bool = DEFAULT_MORGAN_CHIRALITY
+    physchem_raw_dim: int = PHYSCHEM_RAW_DIM
+    physchem_hidden: int = 64
+    physchem_include_mask: bool = True
+    electronic_raw_dim: int = ELECTRONIC_RAW_DIM
+    electronic_hidden: int = 64
+    electronic_include_mask: bool = True
+    fusion_init_alpha: float = 0.01
+    fusion_dropout: float = 0.1
+
+    @property
+    def fusion_enabled(self) -> bool:
+        return bool(self.use_morgan or self.use_physchem or self.use_electronic)
+
+    def validate(self) -> None:
+        if self.encoder not in ENCODERS:
+            raise ValueError("encoder must be one of %s, got %r" % (list(ENCODERS), self.encoder))
+        if int(self.num_layer) < 1:
+            raise ValueError("num_layer must be >= 1, got %r" % (self.num_layer,))
+        if int(self.emb_dim) < 1:
+            raise ValueError("emb_dim must be >= 1, got %r" % (self.emb_dim,))
+        if self.reaction_combine != "concat":
+            raise ValueError(
+                "ChemicalFusionG16Model preserves G16 concat reaction combine, got %r"
+                % (self.reaction_combine,)
+            )
+        if self.reactant_tokens != "comb":
+            raise ValueError(
+                "ChemicalFusionG16Model preserves G16 comb reactant tokens, got %r"
+                % (self.reactant_tokens,)
+            )
+        if self.reactant_pooling != "rn":
+            raise ValueError(
+                "ChemicalFusionG16Model preserves G16 rn pooling, got %r"
+                % (self.reactant_pooling,)
+            )
+        if self.head != "mlp":
+            raise ValueError(
+                "ChemicalFusionG16Model preserves G16 mlp head, got %r" % (self.head,)
+            )
+        if int(self.morgan_dim) < 1 or int(self.morgan_hidden) < 1:
+            raise ValueError("morgan_dim and morgan_hidden must be >= 1")
+        if int(self.physchem_raw_dim) < 1 or int(self.physchem_hidden) < 1:
+            raise ValueError("physchem_raw_dim and physchem_hidden must be >= 1")
+        if int(self.electronic_raw_dim) < 1 or int(self.electronic_hidden) < 1:
+            raise ValueError("electronic_raw_dim and electronic_hidden must be >= 1")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Dict[str, Any]) -> "ChemicalFusionConfig":
+        valid_fields = set(cls.__dataclass_fields__.keys())
+        unknown = sorted(set(payload.keys()) - valid_fields)
+        if unknown:
+            raise ValueError("Unknown ChemicalFusionConfig keys: %s" % (unknown,))
+        return cls(**payload)
+
+    def to_feature_config(self) -> ChemicalFeatureConfig:
+        return ChemicalFeatureConfig(
+            use_morgan=self.use_morgan,
+            use_physchem=self.use_physchem,
+            use_electronic=self.use_electronic,
+            morgan_radius=self.morgan_radius,
+            morgan_dim=self.morgan_dim,
+            morgan_include_chirality=self.morgan_include_chirality,
+            physchem_include_mask=self.physchem_include_mask,
+            electronic_include_mask=self.electronic_include_mask,
+        )
+
+    def to_legacy_g16_config(self) -> Dict[str, Any]:
+        """Return constructor dict matching ``src/model.py`` G16 exactly."""
+        return {
+            "node_in_feats": int(self.node_in_feats),
+            "edge_in_feats": int(self.edge_in_feats),
+            "num_layer": int(self.num_layer),
+            "emb_dim": int(self.emb_dim),
+            "drop_ratio": float(self.drop_ratio),
+            "num_attention_layer": 2,
+            "num_heads": 16,
+            "reaction_combine": "concat",
+            "attention_on": "none",
+            "reactant_tokens": "comb",
+            "reactant_pooling": "rn",
+            "head": "mlp",
+            "encoder": str(self.encoder),
+        }
+
+
+def build_experiment_config(experiment_id: str, **overrides: Any) -> ChemicalFusionConfig:
+    """Create a validated ``ChemicalFusionConfig`` for one of ``M0``-``M7``."""
+    key = str(experiment_id).strip().upper()
+    if key not in EXPERIMENT_CONFIGS:
+        raise ValueError(
+            "Unknown experiment_id %r (expected one of %s)"
+            % (experiment_id, sorted(EXPERIMENT_CONFIGS))
+        )
+    spec = {k: v for k, v in EXPERIMENT_CONFIGS[key].items() if k != "stage"}
+    params = dict(spec)
+    params.update(overrides)
+    params["experiment_id"] = key
+    cfg = ChemicalFusionConfig(**params)
+    cfg.validate()
+    return cfg
+
+
+def is_legacy_g16_config(saved_config: Dict[str, Any]) -> bool:
+    """Return True if ``saved_config`` looks like a ``src/model.py`` G16 config."""
+    return (
+        "use_morgan" not in saved_config
+        and saved_config.get("attention_on") == "none"
+        and saved_config.get("reactant_tokens") == "comb"
+        and saved_config.get("reactant_pooling") == "rn"
+        and saved_config.get("head") == "mlp"
+        and saved_config.get("reaction_combine", "concat") == "concat"
+    )
+
+
+class ChemicalFusionG16Model(nn.Module):
+    """D-MPNN/GINE + G16 Relation Network with optional residual chemical feature fusion."""
+
+    def __init__(self, config: ChemicalFusionConfig) -> None:
+        super().__init__()
+        if isinstance(config, dict):
+            config = ChemicalFusionConfig.from_dict(config)
+        config.validate()
+        self.cfg = config
+        self.config = config.to_dict()
+
+        encoder_cls = GIN if config.encoder == "gine" else DMPNN
+        self.gnn = encoder_cls(
+            config.node_in_feats,
+            config.edge_in_feats,
+            config.num_layer,
+            config.emb_dim,
+            config.drop_ratio,
+        )
+
+        # Only instantiate fusion when at least one non-graph branch is enabled.
+        if config.fusion_enabled:
+            self.fusion: Optional[ChemicalResidualFusion] = ChemicalResidualFusion(
+                emb_dim=config.emb_dim,
+                use_morgan=config.use_morgan,
+                use_physchem=config.use_physchem,
+                use_electronic=config.use_electronic,
+                morgan_dim=config.morgan_dim,
+                morgan_hidden=config.morgan_hidden,
+                physchem_raw_dim=config.physchem_raw_dim,
+                physchem_hidden=config.physchem_hidden,
+                physchem_include_mask=config.physchem_include_mask,
+                electronic_raw_dim=config.electronic_raw_dim,
+                electronic_hidden=config.electronic_hidden,
+                electronic_include_mask=config.electronic_include_mask,
+                init_alpha=config.fusion_init_alpha,
+                dropout=config.fusion_dropout,
+            )
+        else:
+            self.fusion = None
+
+        self.reactant_pool = RelationPooling(config.emb_dim, config.drop_ratio)
+        input_dim = REACTION_COMBINE_DIMS["concat"] * config.emb_dim
+        self.regressor = nn.Sequential(
+            nn.Linear(input_dim, config.emb_dim),
+            nn.ReLU(),
+            nn.Dropout(config.drop_ratio),
+            nn.Linear(config.emb_dim, 1),
+        )
+
+    @classmethod
+    def from_config(cls, config_dict: Dict[str, Any]) -> "ChemicalFusionG16Model":
+        if is_legacy_g16_config(config_dict):
+            cfg = ChemicalFusionConfig(
+                experiment_id="M0",
+                node_in_feats=int(config_dict["node_in_feats"]),
+                edge_in_feats=int(config_dict["edge_in_feats"]),
+                encoder=str(config_dict.get("encoder", "dmpnn")),
+                num_layer=int(config_dict["num_layer"]),
+                emb_dim=int(config_dict["emb_dim"]),
+                drop_ratio=float(config_dict["drop_ratio"]),
+            )
+            return cls(cfg)
+        return cls(ChemicalFusionConfig.from_dict(config_dict))
+
+    def _verify_legacy_config(self, saved_config: Dict[str, Any], allow_legacy_g16: bool) -> None:
+        if not allow_legacy_g16 or self.cfg.fusion_enabled:
+            raise RuntimeError(
+                "Legacy G16 checkpoint can only be loaded into M0 with allow_legacy_g16=True"
+            )
+        legacy_expected = self.cfg.to_legacy_g16_config()
+        ignored = ("drop_ratio", "num_attention_layer", "num_heads")
+        mismatched = {
+            k: (saved_config.get(k), v)
+            for k, v in legacy_expected.items()
+            if k not in ignored and saved_config.get(k) != v
+        }
+        if mismatched:
+            raise RuntimeError(
+                "Legacy G16 checkpoint mismatch (checkpoint vs current): %s" % (mismatched,)
+            )
+
+    def verify_checkpoint_config(
+        self, saved_config: Dict[str, Any], allow_legacy_g16: bool = False
+    ) -> None:
+        """Raise RuntimeError if checkpoint architecture disagrees with this model."""
+        if not saved_config:
+            raise RuntimeError("Checkpoint is missing required 'model_config' metadata")
+        if is_legacy_g16_config(saved_config):
+            self._verify_legacy_config(saved_config, allow_legacy_g16)
+            return
+        ignored_keys = {"drop_ratio", "fusion_dropout", "experiment_id", "fusion_init_alpha"}
+        mismatched = {
+            k: (saved_config.get(k), v)
+            for k, v in self.config.items()
+            if k not in ignored_keys and saved_config.get(k) != v
+        }
+        if mismatched:
+            raise RuntimeError(
+                "Checkpoint model_config mismatch (checkpoint vs current): %s" % (mismatched,)
+            )
+
+    def load_legacy_g16_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
+        """Load weights strictly from a ``src/model.py`` G16 checkpoint into ``M0``."""
+        if self.cfg.fusion_enabled:
+            raise RuntimeError("Cannot load legacy G16 state_dict into fusion-enabled model")
+        self.load_state_dict(state_dict, strict=True)
+
+    @staticmethod
+    def _masked_mean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        weights = mask.unsqueeze(-1).to(x.dtype)
+        count = weights.sum(dim=1).clamp(min=1.0)
+        return (x * weights).sum(dim=1) / count
+
+    @staticmethod
+    def _add_pair_tokens(
+        tokens: torch.Tensor, mask: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact G16 unordered pair-sum token expansion without Python `.item()` loops."""
+        num_slots = tokens.shape[1]
+        tokens = tokens * mask.unsqueeze(-1).to(tokens.dtype)
+        if num_slots < 2:
+            return tokens, mask
+        idx_i, idx_j = torch.triu_indices(
+            num_slots, num_slots, offset=1, device=tokens.device
+        )
+        pair_tokens = tokens[:, idx_i] + tokens[:, idx_j]
+        pair_mask = mask[:, idx_i] & mask[:, idx_j]
+        return (
+            torch.cat((tokens, pair_tokens), dim=1),
+            torch.cat((mask, pair_mask), dim=1),
+        )
+
+    def _fuse_side(
+        self,
+        tokens: torch.Tensor,
+        mask: torch.Tensor,
+        prefix: str,
+        chem_features: Optional[Dict[str, torch.Tensor]],
+        return_diagnostics: bool,
+    ) -> Tuple[torch.Tensor, Optional[Dict[str, Dict[str, torch.Tensor]]]]:
+        """Apply residual fusion to one reaction side (reactants or products)."""
+        if self.fusion is None:
+            return tokens, ({} if return_diagnostics else None)
+        if chem_features is None:
+            raise ValueError(
+                "chem_features dictionary is required when chemical fusion is enabled"
+            )
+        return (
+            self.fusion(
+                tokens,
+                mask,
+                morgan=chem_features.get(prefix + "morgan"),
+                morgan_valid=chem_features.get(prefix + "morgan_valid"),
+                physchem=chem_features.get(prefix + "physchem"),
+                physchem_valid=chem_features.get(prefix + "physchem_valid"),
+                electronic=chem_features.get(prefix + "electronic"),
+                electronic_valid=chem_features.get(prefix + "electronic_valid"),
+                return_diagnostics=return_diagnostics,
+            )
+            if return_diagnostics
+            else (
+                self.fusion(
+                    tokens,
+                    mask,
+                    morgan=chem_features.get(prefix + "morgan"),
+                    morgan_valid=chem_features.get(prefix + "morgan_valid"),
+                    physchem=chem_features.get(prefix + "physchem"),
+                    physchem_valid=chem_features.get(prefix + "physchem_valid"),
+                    electronic=chem_features.get(prefix + "electronic"),
+                    electronic_valid=chem_features.get(prefix + "electronic_valid"),
+                    return_diagnostics=False,
+                ),
+                None,
+            )
+        )
+
+    def get_fusion_coefficients(self) -> Dict[str, float]:
+        """Return current scalar fusion coefficients (empty dict for ``M0``)."""
+        if self.fusion is None:
+            return {}
+        return self.fusion.get_coefficients()
+
+    def forward(
+        self,
+        rmols: List[Any],
+        pmols: List[Any],
+        r_mask: torch.Tensor,
+        p_mask: torch.Tensor,
+        chem_features: Optional[Dict[str, torch.Tensor]] = None,
+        return_diagnostics: bool = False,
+    ):
+        """Run forward pass on per-slot PyG Batch lists, masks, and chemical features.
+
+        Returns predicted yields ``[B]``, or ``(preds, diagnostics)`` when
+        ``return_diagnostics=True``.
+        """
+        r_tokens = torch.stack([self.gnn(g) for g in rmols], dim=1)
+        p_tokens = torch.stack([self.gnn(g) for g in pmols], dim=1)
+        r_mask_b = r_mask.to(device=r_tokens.device, dtype=torch.bool)
+        p_mask_b = p_mask.to(device=p_tokens.device, dtype=torch.bool)
+
+        # Residual chemical fusion happens at the individual molecule level,
+        # strictly BEFORE G16 constructs pairwise combination tokens.
+        r_tokens, r_diag = self._fuse_side(
+            r_tokens, r_mask_b, "r_", chem_features, return_diagnostics
+        )
+        p_tokens, p_diag = self._fuse_side(
+            p_tokens, p_mask_b, "p_", chem_features, return_diagnostics
+        )
+
+        # G16 pair-sum token expansion -> Relation Network pooling.
+        exp_r_tokens, exp_r_mask = self._add_pair_tokens(r_tokens, r_mask_b)
+        reactant_vectors = self.reactant_pool(exp_r_tokens, exp_r_mask)
+        product_vectors = self._masked_mean(p_tokens, p_mask_b)
+
+        reaction_vectors = torch.cat((reactant_vectors, product_vectors), dim=1)
+        preds = self.regressor(reaction_vectors).squeeze(-1)
+
+        if not return_diagnostics:
+            return preds
+        diag: Dict[str, Any] = {
+            "fusion_coefficients": self.get_fusion_coefficients(),
+            "reactant_fusion": r_diag or {},
+            "product_fusion": p_diag or {},
+            "reaction_vectors": reaction_vectors.detach(),
+        }
+        return preds, diag

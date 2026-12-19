@@ -49,6 +49,7 @@ def _make_batch_with_chem(rmol_max_cnt=4, pmol_max_cnt=2, morgan_dim=32, repeate
     p_mask = torch.as_tensor(np.asarray(p_dummy, dtype=bool))
     if repeated and rmol_max_cnt >= 2:
         # Make slot 1 identical to slot 0 for row 0
+        rmols = list(rmols)
         rmols[1] = copy.deepcopy(rmols[0])
         r_mask[:, 1] = r_mask[:, 0]
 

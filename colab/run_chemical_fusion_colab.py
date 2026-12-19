@@ -119,11 +119,23 @@ def load_repository(
 
 
 def install_dependencies(project_dir: Path) -> None:
-    """Install required packages plus pytest/flake8 for remote verification."""
-    req = Path(project_dir) / "requirements.txt"
-    if req.is_file():
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], check=True)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pytest", "flake8"], check=True)
+    """Keep Colab's preinstalled CUDA PyTorch; install missing dependencies only."""
+    del project_dir
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "torch-geometric>=2.6,<3",
+            "rdkit",
+            "tqdm",
+            "pytest",
+            "flake8",
+        ],
+        check=True,
+    )
 
 
 def report_dependency_versions() -> Dict[str, str]:

@@ -11,6 +11,7 @@ removal, training-only descriptor & target normalization, exact resume from
 import argparse
 import json
 import logging
+import math
 import os
 import platform
 import sys
@@ -40,6 +41,11 @@ from chemical_fusion_model import (
     ChemicalFusionG16Model,
     EXPERIMENT_CONFIGS,
     build_experiment_config,
+)
+from matched_difference_loss import (
+    BHMatchedPairIndex,
+    build_bh_matched_pair_index,
+    compute_matched_difference_loss,
 )
 from recipe import target_upper_bound
 from role_assignment import detect_ood_additive_overlap, extract_bh_additive_smiles
@@ -587,6 +593,104 @@ def _collect_environment_info(device: torch.device, provenance: Dict[str, Any]) 
     return info
 
 
+def _validate_difference_loss_weight(args) -> float:
+    weight = float(getattr(args, "difference_loss_weight", 0.0))
+    if not math.isfinite(weight) or weight < 0.0:
+        raise ValueError(
+            "--difference-loss-weight must be finite and >= 0.0, got %r" % (weight,)
+        )
+    if weight > 0.0 and args.dataset not in ("bh", "bh_ood"):
+        raise ValueError(
+            "--difference-loss-weight > 0 is currently supported only for BH/BH OOD, got %r"
+            % (args.dataset,)
+        )
+    return weight
+
+
+def _build_train_pair_tables(
+    args,
+    train_ds: ChemicalFusionSubsetDataset,
+    eval_ds: ChemicalFusionSubsetDataset,
+    device: torch.device,
+    diff_weight: float,
+) -> Tuple[Optional[BHMatchedPairIndex], Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    if diff_weight <= 0.0:
+        return None, None
+    if not args.final_test and (set(train_ds.reaction_ids) & set(eval_ds.reaction_ids)):
+        raise RuntimeError("Leakage error: train and eval reaction_ids overlap")
+    max_rid = max(
+        max(train_ds.reaction_ids, default=0),
+        max(eval_ds.reaction_ids, default=0),
+    )
+    pair_index = build_bh_matched_pair_index(
+        train_ds.rsmi, train_ds.reaction_ids, min_reaction_id_capacity=max_rid
+    )
+    return pair_index, pair_index.build_lookup_tensors(device)
+
+
+def _compute_batch_loss_and_pairs(
+    pred: torch.Tensor,
+    target_scaled: torch.Tensor,
+    loss_fn: torch.nn.Module,
+    reaction_ids: Sequence[int],
+    diff_loss_weight: float,
+    pair_tables: Optional[Tuple[torch.Tensor, torch.Tensor]],
+    unique_pairs_epoch: set,
+) -> Tuple[torch.Tensor, float, float, float, int]:
+    mse_loss = loss_fn(pred, target_scaled)
+    mse_val = float(mse_loss.detach().item())
+    if diff_loss_weight <= 0.0 or pair_tables is None:
+        return mse_loss, mse_val, 0.0, 0.0, 0
+    ctx_tbl, add_tbl = pair_tables
+    rids_t = torch.as_tensor(reaction_ids, dtype=torch.long, device=pred.device)
+    if int(rids_t.min().item()) < 0 or int(rids_t.max().item()) >= int(ctx_tbl.shape[0]):
+        raise RuntimeError("Training batch reaction_id out of pair-table bounds")
+    ctx_ids = ctx_tbl[rids_t]
+    add_ids = add_tbl[rids_t]
+    if not bool(torch.all(ctx_ids >= 0).item()):
+        raise RuntimeError("Leakage error: non-training reaction_id in training batch")
+    diff_loss, n_pairs, idx_i, idx_j = compute_matched_difference_loss(
+        pred, target_scaled, ctx_ids, add_ids
+    )
+    diff_val = float(diff_loss.detach().item()) if n_pairs > 0 else float("nan")
+    weighted_val = float(diff_loss_weight) * diff_val if n_pairs > 0 else 0.0
+    total_loss = mse_loss + float(diff_loss_weight) * diff_loss if n_pairs > 0 else mse_loss
+    if n_pairs > 0:
+        rids_np = [int(r) for r in reaction_ids]
+        for a, b in zip(idx_i.detach().cpu().tolist(), idx_j.detach().cpu().tolist()):
+            ra, rb = rids_np[a], rids_np[b]
+            unique_pairs_epoch.add((ra, rb) if ra < rb else (rb, ra))
+    return total_loss, mse_val, diff_val, weighted_val, n_pairs
+
+
+def _summarize_epoch_aux_stats(
+    mse_losses: List[float],
+    diff_losses: List[float],
+    weighted_diffs: List[float],
+    batch_pair_counts: List[int],
+    n_unique_pairs: int,
+    diff_loss_weight: float,
+) -> Dict[str, Any]:
+    n_batches = len(batch_pair_counts)
+    zero_batches = sum(1 for c in batch_pair_counts if c == 0)
+    mean_mse = float(np.mean(mse_losses)) if mse_losses else float("nan")
+    mean_diff = float(np.mean(diff_losses)) if diff_losses else float("nan")
+    mean_wdiff = float(np.mean(weighted_diffs)) if weighted_diffs else 0.0
+    ratio = (mean_wdiff / mean_mse) if (mean_mse and mean_mse > 0.0) else float("nan")
+    return {
+        "train_mse_loss": mean_mse,
+        "train_diff_loss": mean_diff if diff_loss_weight > 0.0 else 0.0,
+        "train_weighted_diff_loss": mean_wdiff,
+        "train_diff_to_mse_ratio": ratio,
+        "mean_pairs_per_batch": float(np.mean(batch_pair_counts)) if n_batches else 0.0,
+        "total_pairs_in_epoch": int(sum(batch_pair_counts)),
+        "pct_zero_pair_batches": (100.0 * zero_batches / n_batches) if n_batches else 0.0,
+        "n_unique_matched_pairs_epoch": int(n_unique_pairs),
+        "n_batches": n_batches,
+        "n_zero_pair_batches": zero_batches,
+    }
+
+
 def _train_one_epoch(
     net: ChemicalFusionG16Model,
     loader: DataLoader,
@@ -595,9 +699,16 @@ def _train_one_epoch(
     device: torch.device,
     y_mean: float,
     y_std: float,
-) -> Tuple[float, Dict[str, Optional[float]]]:
+    diff_loss_weight: float = 0.0,
+    pair_tables: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[float, Dict[str, Optional[float]], Dict[str, Any]]:
     net.train()
     losses: List[float] = []
+    mse_losses: List[float] = []
+    diff_losses: List[float] = []
+    weighted_diffs: List[float] = []
+    batch_pair_counts: List[int] = []
+    unique_pairs_epoch: set = set()
     labels_all: List[float] = []
     preds_all: List[float] = []
 
@@ -612,17 +723,29 @@ def _train_one_epoch(
             chem_features=batch["chem_features"],
             return_diagnostics=False,
         )
-        loss = loss_fn(pred, target_scaled)
+        loss, mse_v, diff_v, wdiff_v, n_pairs = _compute_batch_loss_and_pairs(
+            pred, target_scaled, loss_fn, batch["reaction_ids"],
+            diff_loss_weight, pair_tables, unique_pairs_epoch,
+        )
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
 
         losses.append(float(loss.detach().item()))
+        mse_losses.append(mse_v)
+        if math.isfinite(diff_v):
+            diff_losses.append(diff_v)
+        weighted_diffs.append(wdiff_v)
+        batch_pair_counts.append(n_pairs)
         labels_all.extend(batch["labels"].detach().cpu().tolist())
         preds_all.extend((pred.detach() * y_std + y_mean).cpu().tolist())
 
     metrics = compute_regression_metrics(labels_all, preds_all)
-    return float(np.mean(losses)), metrics
+    aux_stats = _summarize_epoch_aux_stats(
+        mse_losses, diff_losses, weighted_diffs, batch_pair_counts,
+        len(unique_pairs_epoch), diff_loss_weight,
+    )
+    return float(np.mean(losses)), metrics, aux_stats
 
 
 def _accumulate_fusion_diag(
@@ -844,6 +967,13 @@ def _maybe_restore_last_state(
             "Mid-run resume mismatch in %s: fingerprint %s != %s"
             % (last_state_path, ckpt.get("config_fingerprint"), fp)
         )
+    saved_dw = float(ckpt.get("difference_loss_weight", 0.0))
+    cur_dw = float(getattr(args, "difference_loss_weight", 0.0))
+    if not math.isclose(saved_dw, cur_dw, rel_tol=0.0, abs_tol=1e-12):
+        raise RuntimeError(
+            "Mid-run resume difference_loss_weight mismatch: saved=%r != current=%r"
+            % (saved_dw, cur_dw)
+        )
     net.verify_checkpoint_config(ckpt.get("model_config"))
     _verify_saved_scalers(scalers_dict, ckpt.get("descriptor_scalers") or {})
     net.load_state_dict(ckpt["model_state_dict"], strict=True)
@@ -932,6 +1062,8 @@ def _train_loop(
     history_rows: List[Dict[str, Any]],
     coeff_rows: List[Dict[str, Any]],
     prev_train_sec: float,
+    diff_loss_weight: float = 0.0,
+    pair_tables: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> float:
     total_epochs = int(args.epochs)
     log_every = max(1, int(getattr(args, "log_every", 10)))
@@ -940,8 +1072,10 @@ def _train_loop(
 
     for epoch in range(start_epoch, total_epochs):
         ep_start = time.perf_counter()
-        tr_loss, tr_m = _train_one_epoch(
-            net, train_loader, optimizer, loss_fn, device, y_mean, y_std
+        tr_loss, tr_m, aux_stats = _train_one_epoch(
+            net, train_loader, optimizer, loss_fn, device, y_mean, y_std,
+            diff_loss_weight=diff_loss_weight,
+            pair_tables=pair_tables,
         )
         lr_now = float(optimizer.param_groups[0]["lr"])
         scheduler.step()
@@ -949,6 +1083,14 @@ def _train_loop(
         row: Dict[str, Any] = {
             "epoch": epoch,
             "train_loss": tr_loss,
+            "train_mse_loss": aux_stats["train_mse_loss"],
+            "train_diff_loss": aux_stats["train_diff_loss"],
+            "train_weighted_diff_loss": aux_stats["train_weighted_diff_loss"],
+            "train_diff_to_mse_ratio": aux_stats["train_diff_to_mse_ratio"],
+            "mean_pairs_per_batch": aux_stats["mean_pairs_per_batch"],
+            "total_pairs_in_epoch": aux_stats["total_pairs_in_epoch"],
+            "pct_zero_pair_batches": aux_stats["pct_zero_pair_batches"],
+            "n_unique_matched_pairs_epoch": aux_stats["n_unique_matched_pairs_epoch"],
             "train_mae": tr_m["mae"],
             "train_rmse": tr_m["rmse"],
             "train_r2": tr_m["r2"],
@@ -990,6 +1132,7 @@ def _train_loop(
                     "history_rows": history_rows,
                     "coeff_rows": coeff_rows,
                     "elapsed_train_sec": elapsed_now,
+                    "difference_loss_weight": float(diff_loss_weight),
                 },
             )
     return prev_train_sec + (time.perf_counter() - train_start)
@@ -1042,8 +1185,21 @@ def _write_run_artifacts(
         os.path.join(out_dir, "chemical_fusion_coefficients.csv"), pd.DataFrame(coeff_rows)
     )
 
+    pair_cols = [
+        "epoch", "train_mse_loss", "train_diff_loss", "train_weighted_diff_loss",
+        "train_loss", "train_diff_to_mse_ratio", "mean_pairs_per_batch",
+        "total_pairs_in_epoch", "pct_zero_pair_batches", "n_unique_matched_pairs_epoch",
+    ]
+    hist_df = pd.DataFrame(history_rows)
+    avail_pair_cols = [c for c in pair_cols if c in hist_df.columns]
+    if avail_pair_cols:
+        _atomic_csv_dump(
+            os.path.join(out_dir, "matched_pair_coverage.csv"), hist_df[avail_pair_cols]
+        )
+
     cov_tr = coverage.get("train") or {}
     cov_ev = coverage.get("eval") or {}
+    last_row = history_rows[-1] if history_rows else {}
     summary: Dict[str, Any] = {
         "status": "success",
         "error": "",
@@ -1062,6 +1218,7 @@ def _write_run_artifacts(
         "n_train": split_meta["n_train"],
         "n_eval": split_meta["n_eval"],
         "trainable_parameters": n_params,
+        "difference_loss_weight": float(getattr(args, "difference_loss_weight", 0.0)),
         "use_morgan": bool(model_cfg.use_morgan),
         "use_physchem": bool(model_cfg.use_physchem),
         "use_electronic": bool(model_cfg.use_electronic),
@@ -1073,7 +1230,26 @@ def _write_run_artifacts(
         "mae_det": det_res["metrics"]["mae"],
         "rmse_det": det_res["metrics"]["rmse"],
         "pearson_det": det_res["metrics"]["pearson"],
-        "train_r2_last": history_rows[-1]["train_r2"] if history_rows else None,
+        "train_r2_last": last_row.get("train_r2"),
+        "train_mse_last": last_row.get("train_mse_loss"),
+        "train_diff_loss_last": last_row.get("train_diff_loss"),
+        "train_weighted_diff_loss_last": last_row.get("train_weighted_diff_loss"),
+        "train_diff_to_mse_ratio_last": last_row.get("train_diff_to_mse_ratio"),
+        "mean_pairs_per_batch": (
+            float(hist_df["mean_pairs_per_batch"].mean())
+            if "mean_pairs_per_batch" in hist_df.columns and not hist_df.empty
+            else 0.0
+        ),
+        "mean_pairs_per_epoch": (
+            float(hist_df["total_pairs_in_epoch"].mean())
+            if "total_pairs_in_epoch" in hist_df.columns and not hist_df.empty
+            else 0.0
+        ),
+        "pct_zero_pair_batches": (
+            float(hist_df["pct_zero_pair_batches"].mean())
+            if "pct_zero_pair_batches" in hist_df.columns and not hist_df.empty
+            else 0.0
+        ),
         "feature_extraction_sec": feat_sec,
         "train_runtime_sec": train_sec,
         "inference_runtime_sec": eval_sec,
@@ -1110,6 +1286,7 @@ def _build_fingerprint_payload(
         "lr_gamma": float(args.lr_gamma),
         "mc_passes": int(args.mc_passes),
         "clip_predictions": bool(args.clip_predictions),
+        "difference_loss_weight": float(getattr(args, "difference_loss_weight", 0.0)),
         "smoke": bool(args.smoke),
     }
 
@@ -1194,6 +1371,7 @@ def run_experiment(args) -> Dict[str, Any]:
     if cached_summary is not None:
         return cached_summary
 
+    diff_loss_weight = _validate_difference_loss_weight(args)
     data_pack = prepare_chemical_fusion_datasets(args, model_cfg)
     train_ds = data_pack["train_ds"]
     eval_ds = data_pack["eval_ds"]
@@ -1208,6 +1386,10 @@ def run_experiment(args) -> Dict[str, Any]:
         torch.cuda.manual_seed_all(int(args.seed))
         torch.empty(1, device=device)
         torch.cuda.reset_peak_memory_stats(device)
+
+    pair_index, pair_tables = _build_train_pair_tables(
+        args, train_ds, eval_ds, device, diff_loss_weight
+    )
 
     net = ChemicalFusionG16Model(model_cfg).to(device)
     n_params = sum(p.numel() for p in net.parameters() if p.requires_grad)
@@ -1271,6 +1453,11 @@ def run_experiment(args) -> Dict[str, Any]:
             "precision": "float32",
             "mc_passes": int(args.mc_passes),
             "clip_predictions": bool(args.clip_predictions),
+            "difference_loss_weight": diff_loss_weight,
+            "train_matched_pairs_possible": (
+                pair_index.total_possible_pairs if pair_index is not None else 0
+            ),
+            "train_matched_contexts": (pair_index.n_contexts if pair_index is not None else 0),
             "target_scaler": {"mean": y_mean, "std": y_std},
             "y_max_clip": y_max,
         },
@@ -1318,6 +1505,8 @@ def run_experiment(args) -> Dict[str, Any]:
         history_rows,
         coeff_rows,
         prev_sec,
+        diff_loss_weight=diff_loss_weight,
+        pair_tables=pair_tables,
     )
 
     _save_checkpoint(
@@ -1333,6 +1522,7 @@ def run_experiment(args) -> Dict[str, Any]:
         fp=fp,
         seed=int(args.seed),
         provenance=provenance,
+        extra={"difference_loss_weight": diff_loss_weight},
     )
 
     det_res, mc_preds, mc_metrics, eval_sec = _run_final_evaluation(
@@ -1425,6 +1615,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mc-passes", type=int, default=30)
     parser.add_argument("--no-clip-predictions", dest="clip_predictions", action="store_false")
     parser.set_defaults(clip_predictions=True)
+    parser.add_argument(
+        "--difference-loss-weight",
+        type=float,
+        default=0.0,
+        help="Optional R05 auxiliary matched-additive difference MSE loss weight (default 0.0).",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--log-every", type=int, default=10)

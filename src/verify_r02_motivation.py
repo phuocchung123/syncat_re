@@ -5,7 +5,6 @@ import json
 import os
 from typing import Any, Dict, List
 
-import numpy as np
 import pandas as pd
 
 from matched_difference_loss import (

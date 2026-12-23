@@ -42,7 +42,7 @@ from test_role_aware_grid import _write_synthetic_bh_npz_folder  # noqa: E402
 _HAL1 = "Clc1ccccc1"
 _HAL2 = "Brc1ccccc1"
 _AMINE = "Cc1ccc(N)cc1"
-_CAT = "Pd"
+_CAT = "[Pd]"
 _LIG = "CP(C)C"
 _BASE = "CN=C(N(C)C)N(C)C"
 _PROD1 = "Cc1ccc(Nc2ccccc2)cc1"

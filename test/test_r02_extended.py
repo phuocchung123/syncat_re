@@ -23,6 +23,7 @@ from analyze_r02_extended import (  # noqa: E402
 )
 from run_r02_extended import (  # noqa: E402
     _build_single_run_args,
+    _copy_no_pt_file_set,
     build_experiment_matrix,
     build_parser,
     validate_run_directory,
@@ -248,3 +249,17 @@ def test_end_to_end_r02_extended_outputs_all_artifacts(tmp_path):
     for rkey in ("markdown", "pdf", "ai_handoff"):
         rpath = summary["reports"][rkey]
         assert os.path.isfile(rpath) and os.path.getsize(rpath) > 0
+
+
+def test_drive_sync_excludes_pt_checkpoints(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    (src / "sub").mkdir(parents=True)
+    (src / "summary.json").write_text("{}", encoding="utf-8")
+    (src / "sub" / "predictions.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (src / "sub" / "last_state.pt").write_bytes(b"weights")
+    copied = _copy_no_pt_file_set(str(src), str(dst))
+    assert copied == 2
+    assert (dst / "summary.json").is_file()
+    assert (dst / "sub" / "predictions.csv").is_file()
+    assert not (dst / "sub" / "last_state.pt").exists()

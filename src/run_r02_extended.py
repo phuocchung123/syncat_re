@@ -47,6 +47,54 @@ PHASE_D_SPECS: Tuple[Tuple[str, int], ...] = (
     ("test4", 1),
 )
 ALLOWED_REUSE_EXTS: Tuple[str, ...] = (".csv", ".json", ".log")
+ALLOWED_SYNC_EXTS: Tuple[str, ...] = (".csv", ".json", ".log", ".md", ".png", ".pdf")
+
+
+def _copy_no_pt_file_set(
+    src_dir: str, dst_dir: str, exts: Tuple[str, ...] = ALLOWED_SYNC_EXTS
+) -> int:
+    """Copy non-.pt artifact files from src_dir to dst_dir (preserving relative dirs)."""
+    if not src_dir or not os.path.isdir(src_dir):
+        return 0
+    copied = 0
+    for root, _, files in os.walk(src_dir):
+        rel = os.path.relpath(root, src_dir)
+        target_root = dst_dir if rel == "." else os.path.join(dst_dir, rel)
+        for fname in sorted(files):
+            if os.path.splitext(fname)[1].lower() not in exts:
+                continue
+            src_p = os.path.join(root, fname)
+            dst_p = os.path.join(target_root, fname)
+            os.makedirs(target_root, exist_ok=True)
+            if (
+                not os.path.isfile(dst_p)
+                or os.path.getsize(dst_p) != os.path.getsize(src_p)
+                or os.path.getmtime(src_p) > os.path.getmtime(dst_p)
+            ):
+                shutil.copy2(src_p, dst_p)
+                copied += 1
+    return copied
+
+
+def _sync_progress_to_drive(out_dir: str, drive_sync_dir: Optional[str], run_rel: str = "") -> None:
+    """Incrementally mirror metadata and a completed run (zero .pt files) to Drive."""
+    if not drive_sync_dir:
+        return
+    os.makedirs(drive_sync_dir, exist_ok=True)
+    for fname in ("config.json", "environment.json", "progress_manifest.csv", "progress_manifest.json"):
+        src_p = os.path.join(out_dir, fname)
+        if os.path.isfile(src_p):
+            shutil.copy2(src_p, os.path.join(drive_sync_dir, fname))
+    _copy_no_pt_file_set(
+        os.path.join(out_dir, "training_references"),
+        os.path.join(drive_sync_dir, "training_references"),
+    )
+    if run_rel:
+        _copy_no_pt_file_set(
+            os.path.join(out_dir, run_rel),
+            os.path.join(drive_sync_dir, run_rel),
+            exts=ALLOWED_REUSE_EXTS,
+        )
 
 
 def build_experiment_matrix(seeds: Sequence[int] = DEFAULT_SEEDS) -> List[Dict[str, Any]]:
@@ -472,12 +520,17 @@ def _sync_existing_new_runs(
     refs: Dict[Tuple[str, int], Dict[str, Any]],
     manifest: Dict[Tuple[str, int, int], Dict[str, Any]],
 ) -> None:
+    drive_dir = getattr(args, "drive_sync_dir", None)
     for split_name, fold in list(PHASE_C_SPECS) + list(PHASE_D_SPECS):
         ref = refs.get((split_name, fold))
         for seed in args.seeds:
             key = _manifest_key(split_name, fold, seed)
             entry = manifest[key]
             rdir = _run_subdir(runs_root, split_name, fold, seed)
+            if drive_dir and not os.path.isfile(os.path.join(rdir, "summary.json")):
+                drv_rdir = _run_subdir(os.path.join(drive_dir, "runs"), split_name, fold, seed)
+                if os.path.isfile(os.path.join(drv_rdir, "summary.json")):
+                    _copy_no_pt_file_set(drv_rdir, rdir, exts=ALLOWED_REUSE_EXTS)
             if os.path.isfile(os.path.join(rdir, "summary.json")):
                 ok, msg, summary = validate_run_directory(
                     rdir, split_name, fold, int(seed),
@@ -536,6 +589,11 @@ def _execute_scheduled_runs(
                     int(args.epochs), "" if ok else msg,
                 )
                 _save_manifest(out_dir, manifest)
+                _sync_progress_to_drive(
+                    out_dir,
+                    getattr(args, "drive_sync_dir", None),
+                    run_rel=os.path.relpath(rdir, out_dir),
+                )
                 if not ok:
                     raise RuntimeError(
                         "Post-run verification failed for %s fold%d seed%d: %s"
@@ -617,6 +675,7 @@ def run_r02_extended(args) -> Dict[str, Any]:
     _sync_reused_r02_runs(args, runs_root, refs, manifest)
     _sync_existing_new_runs(args, runs_root, refs, manifest)
     _save_manifest(out_dir, manifest)
+    _sync_progress_to_drive(out_dir, getattr(args, "drive_sync_dir", None))
 
     new_summaries = _execute_scheduled_runs(args, out_dir, runs_root, refs, manifest)
     analysis_summary = None
@@ -631,6 +690,9 @@ def run_r02_extended(args) -> Dict[str, Any]:
             strict_expected=int(args.strict_expected),
             smoke=bool(args.smoke),
         )
+        if getattr(args, "drive_sync_dir", None):
+            _copy_no_pt_file_set(ana_dir, os.path.join(args.drive_sync_dir, "analysis"))
+            _sync_progress_to_drive(out_dir, args.drive_sync_dir)
     return {
         "out_dir": out_dir,
         "manifest_rows": len(manifest),
@@ -652,6 +714,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional path to existing R02 g16_additive_error_diagnosis directory.",
+    )
+    parser.add_argument(
+        "--drive-sync-dir",
+        type=str,
+        default=None,
+        help="Optional persistent dir (e.g. Google Drive) synced after every run (zero .pt).",
     )
     parser.add_argument(
         "--phase",

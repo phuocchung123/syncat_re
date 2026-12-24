@@ -162,12 +162,18 @@ def compute_three_way_bias_decomposition(
     }
 
 
+def _safe_nanmean(values) -> float:
+    arr = pd.to_numeric(pd.Series(list(values)), errors="coerce").to_numpy(dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    return float(np.mean(finite)) if finite.size > 0 else float("nan")
+
+
 def _aggregate_decomp_and_folds(
     run_df: pd.DataFrame, base_decomp: pd.DataFrame
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     agg_decomp = []
     for (sp, fld, pm), g in base_decomp.groupby(["split", "fold", "pred_mode"], sort=True):
-        for rtype, fn in (("fold_mean", lambda s: float(np.nanmean(s))), ("fold_std", _sample_std)):
+        for rtype, fn in (("fold_mean", _safe_nanmean), ("fold_std", _sample_std)):
             rec: Dict[str, Any] = {
                 "row_type": rtype, "split": str(sp), "fold": int(fld),
                 "seed": rtype, "pred_mode": pm, "diagnostic_only": True,
@@ -189,16 +195,14 @@ def _aggregate_decomp_and_folds(
             {
                 "split": str(sp), "fold": int(fld), "pred_mode": pm,
                 "n_seeds": int(len(g)), "n_eval": int(g["n_eval"].iloc[0]),
-                "r2_mean": float(np.nanmean(g["r2"])), "r2_std": _sample_std(g["r2"]),
-                "mae_mean": float(np.nanmean(g["mae"])), "mae_std": _sample_std(g["mae"]),
-                "rmse_mean": float(np.nanmean(g["rmse"])), "rmse_std": _sample_std(g["rmse"]),
-                "pearson_mean": float(np.nanmean(g["pearson"])),
-                "bias_fraction_mean": float(np.nanmean(g["total_bias_fraction"])),
+                "r2_mean": _safe_nanmean(g["r2"]), "r2_std": _sample_std(g["r2"]),
+                "mae_mean": _safe_nanmean(g["mae"]), "mae_std": _sample_std(g["mae"]),
+                "rmse_mean": _safe_nanmean(g["rmse"]), "rmse_std": _sample_std(g["rmse"]),
+                "pearson_mean": _safe_nanmean(g["pearson"]),
+                "bias_fraction_mean": _safe_nanmean(g["total_bias_fraction"]),
                 "bias_fraction_std": _sample_std(g["total_bias_fraction"]),
-                "train_r2_last_mean": float(np.nanmean(g["train_r2_last"].dropna()))
-                if g["train_r2_last"].notna().any() else float("nan"),
-                "runtime_sec_mean": float(np.nanmean(g["train_runtime_sec"].dropna()))
-                if g["train_runtime_sec"].notna().any() else float("nan"),
+                "train_r2_last_mean": _safe_nanmean(g["train_r2_last"]),
+                "runtime_sec_mean": _safe_nanmean(g["train_runtime_sec"]),
             }
         )
     fold_df = pd.DataFrame(fold_rows)
@@ -207,11 +211,11 @@ def _aggregate_decomp_and_folds(
         pool_rows.append(
             {
                 "split": str(sp), "pred_mode": pm, "n_folds": int(len(g)),
-                "r2_fold_mean": float(np.nanmean(g["r2_mean"])),
+                "r2_fold_mean": _safe_nanmean(g["r2_mean"]),
                 "r2_fold_std": _sample_std(g["r2_mean"]),
-                "mae_fold_mean": float(np.nanmean(g["mae_mean"])),
-                "rmse_fold_mean": float(np.nanmean(g["rmse_mean"])),
-                "bias_fraction_fold_mean": float(np.nanmean(g["bias_fraction_mean"])),
+                "mae_fold_mean": _safe_nanmean(g["mae_mean"]),
+                "rmse_fold_mean": _safe_nanmean(g["rmse_mean"]),
+                "bias_fraction_fold_mean": _safe_nanmean(g["bias_fraction_mean"]),
                 "bias_fraction_fold_std": _sample_std(g["bias_fraction_mean"]),
             }
         )
@@ -341,14 +345,14 @@ def _compute_additive_blind_baselines(
                 "row_type": "fold_mean", "split": str(sp), "fold": int(fld),
                 "seed": "mean", "pred_mode": pm, "baseline_name": bname,
                 "context_hit_rate": float(g["context_hit_rate"].mean()),
-                "m0_r2": float(np.nanmean(g["m0_r2"])),
-                "baseline_r2": float(np.nanmean(g["baseline_r2"])),
-                "delta_r2_m0_minus_baseline": float(np.nanmean(g["delta_r2_m0_minus_baseline"])),
-                "m0_mae": float(np.nanmean(g["m0_mae"])),
-                "baseline_mae": float(np.nanmean(g["baseline_mae"])),
-                "m0_rmse": float(np.nanmean(g["m0_rmse"])),
-                "baseline_rmse": float(np.nanmean(g["baseline_rmse"])),
-                "delta_rmse_m0_minus_baseline": float(np.nanmean(g["delta_rmse_m0_minus_baseline"])),
+                "m0_r2": _safe_nanmean(g["m0_r2"]),
+                "baseline_r2": _safe_nanmean(g["baseline_r2"]),
+                "delta_r2_m0_minus_baseline": _safe_nanmean(g["delta_r2_m0_minus_baseline"]),
+                "m0_mae": _safe_nanmean(g["m0_mae"]),
+                "baseline_mae": _safe_nanmean(g["baseline_mae"]),
+                "m0_rmse": _safe_nanmean(g["m0_rmse"]),
+                "baseline_rmse": _safe_nanmean(g["baseline_rmse"]),
+                "delta_rmse_m0_minus_baseline": _safe_nanmean(g["delta_rmse_m0_minus_baseline"]),
             }
         )
     return pd.concat([base_df, pd.DataFrame(agg)], ignore_index=True)
@@ -778,7 +782,7 @@ def _compute_cross_pool_overlap(
         stats["same_bias_sign_frac"] = float(sub_mc["same_bias_sign"].mean())
         stats["bias_pearson_r"] = float(pearsonr(sub_mc["test3_bias"], sub_mc["test4_bias"])[0])
         stats["bias_spearman_r"] = float(spearmanr(sub_mc["test3_bias"], sub_mc["test4_bias"])[0])
-        stats["mean_shared_rxn_error_pearson"] = float(np.nanmean(sub_mc["shared_rxn_error_pearson"]))
+        stats["mean_shared_rxn_error_pearson"] = _safe_nanmean(sub_mc["shared_rxn_error_pearson"])
     return cdf, stats
 
 
@@ -1056,12 +1060,12 @@ def analyze_r02_extended(
     for pm, g in fold_df.groupby("pred_mode", sort=True):
         d_sub = decomp_df[(decomp_df["pred_mode"] == pm) & (decomp_df["row_type"] == "fold_mean")]
         macro_summary[str(pm)] = {
-            "r2_fold_mean": float(np.nanmean(g["r2_mean"])),
+            "r2_fold_mean": _safe_nanmean(g["r2_mean"]),
             "r2_fold_std": _sample_std(g["r2_mean"]),
-            "mae_fold_mean": float(np.nanmean(g["mae_mean"])),
-            "rmse_fold_mean": float(np.nanmean(g["rmse_mean"])),
+            "mae_fold_mean": _safe_nanmean(g["mae_mean"]),
+            "rmse_fold_mean": _safe_nanmean(g["rmse_mean"]),
             "total_bias_fraction_mean": (
-                float(np.nanmean(d_sub["total_bias_fraction"])) if not d_sub.empty else float("nan")
+                _safe_nanmean(d_sub["total_bias_fraction"]) if not d_sub.empty else float("nan")
             ),
         }
     summary_payload: Dict[str, Any] = {

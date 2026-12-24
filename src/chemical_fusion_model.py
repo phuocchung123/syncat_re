@@ -379,16 +379,36 @@ class ChemicalFusionG16Model(nn.Module):
         p_mask: torch.Tensor,
         chem_features: Optional[Dict[str, torch.Tensor]] = None,
         return_diagnostics: bool = False,
+        additive_slot_idx: Optional[torch.Tensor] = None,
+        return_additive_embedding: bool = False,
     ):
         """Run forward pass on per-slot PyG Batch lists, masks, and chemical features.
 
-        Returns predicted yields ``[B]``, or ``(preds, diagnostics)`` when
-        ``return_diagnostics=True``.
+        When ``return_additive_embedding=False`` (default), returns ``preds`` ``[B]``
+        (or ``(preds, diag)`` when ``return_diagnostics=True``). When enabled for
+        training-only auxiliary tasks, also extracts the live, undetached additive
+        D-MPNN vector strictly before G16 pair expansion.
         """
         r_tokens = torch.stack([self.gnn(g) for g in rmols], dim=1)
         p_tokens = torch.stack([self.gnn(g) for g in pmols], dim=1)
         r_mask_b = r_mask.to(device=r_tokens.device, dtype=torch.bool)
         p_mask_b = p_mask.to(device=p_tokens.device, dtype=torch.bool)
+
+        add_emb: Optional[torch.Tensor] = None
+        if return_additive_embedding:
+            if additive_slot_idx is None:
+                raise ValueError("additive_slot_idx is required when return_additive_embedding=True")
+            bsz, n_slots, _ = r_tokens.shape
+            slot_t = additive_slot_idx.to(device=r_tokens.device, dtype=torch.long)
+            if slot_t.ndim != 1 or int(slot_t.shape[0]) != int(bsz):
+                raise ValueError("additive_slot_idx must be 1D matching batch size %d" % int(bsz))
+            if bool(torch.any((slot_t < 0) | (slot_t >= n_slots)).item()):
+                raise ValueError("additive_slot_idx out of bounds for %d reactant slots" % int(n_slots))
+            batch_arange = torch.arange(bsz, device=r_tokens.device)
+            if not bool(torch.all(r_mask_b[batch_arange, slot_t]).item()):
+                raise ValueError("additive_slot_idx points to a padded/masked reactant slot")
+            # Live, undetached additive D-MPNN vector strictly BEFORE pair expansion.
+            add_emb = r_tokens[batch_arange, slot_t]
 
         # Residual chemical fusion happens at the individual molecule level,
         # strictly BEFORE G16 constructs pairwise combination tokens.
@@ -408,11 +428,13 @@ class ChemicalFusionG16Model(nn.Module):
         preds = self.regressor(reaction_vectors).squeeze(-1)
 
         if not return_diagnostics:
-            return preds
+            return (preds, add_emb) if return_additive_embedding else preds
         diag: Dict[str, Any] = {
             "fusion_coefficients": self.get_fusion_coefficients(),
             "reactant_fusion": r_diag or {},
             "product_fusion": p_diag or {},
             "reaction_vectors": reaction_vectors.detach(),
         }
+        if return_additive_embedding:
+            diag["additive_embedding"] = add_emb
         return preds, diag

@@ -42,6 +42,19 @@ from chemical_fusion_model import (
     EXPERIMENT_CONFIGS,
     build_experiment_config,
 )
+from jepa_auxiliary import (
+    JEPA_VAR_EPS,
+    JEPA_VAR_FLOOR,
+    JEPA_VAR_WEIGHT,
+    JEPARuntimeContext,
+    build_jepa_runtime_context,
+    compute_jepa_batch_loss,
+    hash_row_order,
+    hash_state_dict,
+    lookup_batch_additive_slots,
+    summarize_jepa_epoch,
+    verify_jepa_resume_payload,
+)
 from matched_difference_loss import (
     BHMatchedPairIndex,
     build_bh_matched_pair_index,
@@ -701,6 +714,8 @@ def _train_one_epoch(
     y_std: float,
     diff_loss_weight: float = 0.0,
     pair_tables: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    jepa_ctx: Optional[JEPARuntimeContext] = None,
+    record_row_order: bool = False,
 ) -> Tuple[float, Dict[str, Optional[float]], Dict[str, Any]]:
     net.train()
     losses: List[float] = []
@@ -709,24 +724,51 @@ def _train_one_epoch(
     weighted_diffs: List[float] = []
     batch_pair_counts: List[int] = []
     unique_pairs_epoch: set = set()
+    jepa_buckets: List[Dict[str, Any]] = []
+    ep_rids_seen: List[int] = []
     labels_all: List[float] = []
     preds_all: List[float] = []
+    jepa_on = jepa_ctx is not None and jepa_ctx.enabled
 
-    for raw_batch in loader:
+    for b_idx, raw_batch in enumerate(loader):
+        if record_row_order:
+            ep_rids_seen.extend(int(r) for r in raw_batch["reaction_ids"])
         batch = _batch_to_device(raw_batch, device)
         target_scaled = (batch["labels"] - y_mean) / y_std
-        pred = net(
-            batch["rmols"],
-            batch["pmols"],
-            batch["r_mask"],
-            batch["p_mask"],
-            chem_features=batch["chem_features"],
-            return_diagnostics=False,
-        )
-        loss, mse_v, diff_v, wdiff_v, n_pairs = _compute_batch_loss_and_pairs(
-            pred, target_scaled, loss_fn, batch["reaction_ids"],
-            diff_loss_weight, pair_tables, unique_pairs_epoch,
-        )
+        if jepa_on:
+            slots = lookup_batch_additive_slots(jepa_ctx, batch["reaction_ids"], device)
+            pred, add_emb = net(
+                batch["rmols"],
+                batch["pmols"],
+                batch["r_mask"],
+                batch["p_mask"],
+                chem_features=batch["chem_features"],
+                return_diagnostics=False,
+                additive_slot_idx=slots,
+                return_additive_embedding=True,
+            )
+            loss, mse_v, diff_v, wdiff_v, n_pairs = _compute_batch_loss_and_pairs(
+                pred, target_scaled, loss_fn, batch["reaction_ids"],
+                diff_loss_weight, pair_tables, unique_pairs_epoch,
+            )
+            loss, j_stats = compute_jepa_batch_loss(
+                jepa_ctx, net, add_emb, batch["reaction_ids"], loss,
+                check_encoder_grad=(record_row_order and b_idx == 0),
+            )
+            jepa_buckets.append(j_stats)
+        else:
+            pred = net(
+                batch["rmols"],
+                batch["pmols"],
+                batch["r_mask"],
+                batch["p_mask"],
+                chem_features=batch["chem_features"],
+                return_diagnostics=False,
+            )
+            loss, mse_v, diff_v, wdiff_v, n_pairs = _compute_batch_loss_and_pairs(
+                pred, target_scaled, loss_fn, batch["reaction_ids"],
+                diff_loss_weight, pair_tables, unique_pairs_epoch,
+            )
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
@@ -745,6 +787,10 @@ def _train_one_epoch(
         mse_losses, diff_losses, weighted_diffs, batch_pair_counts,
         len(unique_pairs_epoch), diff_loss_weight,
     )
+    if jepa_on:
+        aux_stats.update(summarize_jepa_epoch(jepa_buckets, aux_stats["train_mse_loss"], jepa_ctx))
+    if record_row_order:
+        aux_stats["first_epoch_row_order_hash"] = hash_row_order(ep_rids_seen)
     return float(np.mean(losses)), metrics, aux_stats
 
 
@@ -957,10 +1003,11 @@ def _maybe_restore_last_state(
     scalers_dict: Dict[str, Optional[Dict[str, Any]]],
     fp: str,
     logger: logging.Logger,
-) -> Tuple[int, List[Dict[str, Any]], List[Dict[str, Any]], float]:
+    jepa_ctx: Optional[JEPARuntimeContext] = None,
+) -> Tuple[int, List[Dict[str, Any]], List[Dict[str, Any]], float, str]:
     """Restore mid-training state from ``last_state.pt`` when resuming."""
     if not (args.resume and os.path.isfile(last_state_path)):
-        return 0, [], [], 0.0
+        return 0, [], [], 0.0, ""
     ckpt = torch.load(last_state_path, map_location="cpu", weights_only=False)
     if ckpt.get("config_fingerprint") != fp:
         raise RuntimeError(
@@ -974,6 +1021,10 @@ def _maybe_restore_last_state(
             "Mid-run resume difference_loss_weight mismatch: saved=%r != current=%r"
             % (saved_dw, cur_dw)
         )
+    if jepa_ctx is not None:
+        verify_jepa_resume_payload(ckpt, jepa_ctx)
+        if jepa_ctx.enabled and ckpt.get("jepa_aux_encoder_grad_norm_ep0") is not None:
+            jepa_ctx.encoder_grad_norm_ep0 = float(ckpt["jepa_aux_encoder_grad_norm_ep0"])
     net.verify_checkpoint_config(ckpt.get("model_config"))
     _verify_saved_scalers(scalers_dict, ckpt.get("descriptor_scalers") or {})
     net.load_state_dict(ckpt["model_state_dict"], strict=True)
@@ -986,8 +1037,9 @@ def _maybe_restore_last_state(
     hist = list(ckpt.get("history_rows") or [])
     coeffs = list(ckpt.get("coeff_rows") or [])
     prev_sec = float(ckpt.get("elapsed_train_sec", 0.0))
+    ep0_hash = str(ckpt.get("first_epoch_row_order_hash", "") or "")
     logger.info("Resuming mid-run from epoch %d in %s", start_ep, last_state_path)
-    return start_ep, hist, coeffs, prev_sec
+    return start_ep, hist, coeffs, prev_sec, ep0_hash
 
 
 def _verify_saved_scalers(
@@ -1040,6 +1092,17 @@ def _maybe_log_epoch(
         row["rel_norm_p_" + bname] = bstats.get("product_mean_rel_norm", np.nan)
 
 
+def _jepa_ckpt_extra(jepa_ctx: Optional[JEPARuntimeContext], ep0_hash: str) -> Dict[str, Any]:
+    extra: Dict[str, Any] = {"first_epoch_row_order_hash": ep0_hash}
+    if jepa_ctx is None:
+        return extra
+    extra.update(jepa_ctx.fingerprint_fields())
+    if jepa_ctx.enabled:
+        extra["jepa_head_state_dict"] = jepa_ctx.head.state_dict()
+        extra["jepa_aux_encoder_grad_norm_ep0"] = jepa_ctx.encoder_grad_norm_ep0
+    return extra
+
+
 def _train_loop(
     args,
     net: ChemicalFusionG16Model,
@@ -1064,11 +1127,14 @@ def _train_loop(
     prev_train_sec: float,
     diff_loss_weight: float = 0.0,
     pair_tables: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-) -> float:
+    jepa_ctx: Optional[JEPARuntimeContext] = None,
+    first_epoch_row_order_hash: str = "",
+) -> Tuple[float, str]:
     total_epochs = int(args.epochs)
     log_every = max(1, int(getattr(args, "log_every", 10)))
     ckpt_every = 1 if total_epochs <= 20 else max(1, int(getattr(args, "checkpoint_every", 25)))
     train_start = time.perf_counter()
+    ep0_hash = first_epoch_row_order_hash
 
     for epoch in range(start_epoch, total_epochs):
         ep_start = time.perf_counter()
@@ -1076,21 +1142,17 @@ def _train_loop(
             net, train_loader, optimizer, loss_fn, device, y_mean, y_std,
             diff_loss_weight=diff_loss_weight,
             pair_tables=pair_tables,
+            jepa_ctx=jepa_ctx,
+            record_row_order=(epoch == 0),
         )
+        if epoch == 0 and aux_stats.get("first_epoch_row_order_hash"):
+            ep0_hash = str(aux_stats.pop("first_epoch_row_order_hash"))
         lr_now = float(optimizer.param_groups[0]["lr"])
         scheduler.step()
         coeffs = net.get_fusion_coefficients()
         row: Dict[str, Any] = {
             "epoch": epoch,
             "train_loss": tr_loss,
-            "train_mse_loss": aux_stats["train_mse_loss"],
-            "train_diff_loss": aux_stats["train_diff_loss"],
-            "train_weighted_diff_loss": aux_stats["train_weighted_diff_loss"],
-            "train_diff_to_mse_ratio": aux_stats["train_diff_to_mse_ratio"],
-            "mean_pairs_per_batch": aux_stats["mean_pairs_per_batch"],
-            "total_pairs_in_epoch": aux_stats["total_pairs_in_epoch"],
-            "pct_zero_pair_batches": aux_stats["pct_zero_pair_batches"],
-            "n_unique_matched_pairs_epoch": aux_stats["n_unique_matched_pairs_epoch"],
             "train_mae": tr_m["mae"],
             "train_rmse": tr_m["rmse"],
             "train_r2": tr_m["r2"],
@@ -1102,6 +1164,7 @@ def _train_loop(
                 else np.nan
             ),
         }
+        row.update({k: v for k, v in aux_stats.items() if k not in ("n_batches", "n_zero_pair_batches")})
         for bname, aval in coeffs.items():
             row["alpha_" + bname] = aval
 
@@ -1114,28 +1177,21 @@ def _train_loop(
         history_rows.append(row)
         if ((epoch + 1) % ckpt_every == 0) or (epoch == total_epochs - 1):
             elapsed_now = prev_train_sec + (time.perf_counter() - train_start)
+            ckpt_extra = {
+                "loader_rng_state": loader_gen.get_state(),
+                "history_rows": history_rows,
+                "coeff_rows": coeff_rows,
+                "elapsed_train_sec": elapsed_now,
+                "difference_loss_weight": float(diff_loss_weight),
+            }
+            ckpt_extra.update(_jepa_ckpt_extra(jepa_ctx, ep0_hash))
             _save_checkpoint(
-                last_state_path,
-                net,
-                optimizer,
-                scheduler,
-                epochs_completed=epoch + 1,
-                y_mean=y_mean,
-                y_std=y_std,
-                scalers=scalers_dict,
-                feature_config=feature_cfg_dict,
-                fp=fp,
-                seed=int(args.seed),
-                provenance=provenance,
-                extra={
-                    "loader_rng_state": loader_gen.get_state(),
-                    "history_rows": history_rows,
-                    "coeff_rows": coeff_rows,
-                    "elapsed_train_sec": elapsed_now,
-                    "difference_loss_weight": float(diff_loss_weight),
-                },
+                last_state_path, net, optimizer, scheduler, epochs_completed=epoch + 1,
+                y_mean=y_mean, y_std=y_std, scalers=scalers_dict,
+                feature_config=feature_cfg_dict, fp=fp, seed=int(args.seed),
+                provenance=provenance, extra=ckpt_extra,
             )
-    return prev_train_sec + (time.perf_counter() - train_start)
+    return prev_train_sec + (time.perf_counter() - train_start), ep0_hash
 
 
 def _write_run_artifacts(
@@ -1156,6 +1212,9 @@ def _write_run_artifacts(
     history_rows: List[Dict[str, Any]],
     coeff_rows: List[Dict[str, Any]],
     coverage: Dict[str, Any],
+    jepa_ctx: Optional[JEPARuntimeContext] = None,
+    shared_init_hash: str = "",
+    first_epoch_row_order_hash: str = "",
 ) -> Dict[str, Any]:
     eval_kind = split_meta["evaluation_stage"]
     pred_df = pd.DataFrame(
@@ -1261,15 +1320,32 @@ def _write_run_artifacts(
         "eval_physchem_cov": (cov_ev.get("physchem") or {}).get("molecule_coverage_ratio"),
         "train_morgan_cov": (cov_tr.get("morgan") or {}).get("molecule_coverage_ratio"),
         "eval_morgan_cov": (cov_ev.get("morgan") or {}).get("molecule_coverage_ratio"),
+        "shared_init_hash": shared_init_hash,
+        "first_epoch_row_order_hash": first_epoch_row_order_hash,
+        "jepa_enabled": bool(jepa_ctx.enabled) if jepa_ctx is not None else False,
+        "jepa_aux_weight": float(jepa_ctx.weight) if jepa_ctx is not None else 0.0,
+        "jepa_aux_parameters": int(jepa_ctx.aux_param_count) if jepa_ctx is not None else 0,
+        "total_trainable_parameters": (
+            int(n_params + jepa_ctx.aux_param_count) if jepa_ctx is not None else int(n_params)
+        ),
+        "jepa_target_transform_hash": jepa_ctx.target_transform_hash if jepa_ctx is not None else "",
+        "jepa_stage1_gate_hash": jepa_ctx.stage1_gate_hash if jepa_ctx is not None else "",
+        "jepa_aux_encoder_grad_norm_ep0": jepa_ctx.encoder_grad_norm_ep0 if jepa_ctx is not None else None,
+        "train_jepa_mse_emb_last": last_row.get("train_jepa_mse_emb"),
+        "train_jepa_var_loss_last": last_row.get("train_jepa_var_loss"),
+        "train_jepa_code_std_mean_last": last_row.get("train_jepa_code_std_mean"),
     }
     _atomic_json_dump(os.path.join(out_dir, "summary.json"), summary)
     return summary
 
 
 def _build_fingerprint_payload(
-    args, model_cfg: ChemicalFusionConfig, split_meta: Dict[str, Any]
+    args,
+    model_cfg: ChemicalFusionConfig,
+    split_meta: Dict[str, Any],
+    jepa_ctx: Optional[JEPARuntimeContext] = None,
 ) -> Dict[str, Any]:
-    return {
+    payload = {
         "model_config": model_cfg.to_dict(),
         "feature_config": model_cfg.to_feature_config().to_dict(),
         "dataset": args.dataset,
@@ -1289,6 +1365,13 @@ def _build_fingerprint_payload(
         "difference_loss_weight": float(getattr(args, "difference_loss_weight", 0.0)),
         "smoke": bool(args.smoke),
     }
+    if jepa_ctx is not None and (jepa_ctx.enabled or jepa_ctx.arm_label):
+        payload.update(jepa_ctx.fingerprint_fields())
+    elif float(getattr(args, "jepa_aux_weight", 0.0)) > 0.0 or getattr(args, "jepa_arm_label", None):
+        payload["arm_label"] = str(getattr(args, "jepa_arm_label", "") or "")
+        payload["jepa_enabled"] = float(getattr(args, "jepa_aux_weight", 0.0)) > 0.0
+        payload["jepa_aux_weight"] = float(getattr(args, "jepa_aux_weight", 0.0))
+    return payload
 
 
 def _resolve_eval_kind_hint(args) -> str:
@@ -1356,20 +1439,22 @@ def run_experiment(args) -> Dict[str, Any]:
     )
     del pool
 
-    # Fast fingerprint check before RDKit extraction when already completed.
-    fp_early = config_fingerprint(
-        _build_fingerprint_payload(
-            args,
-            model_cfg,
-            {
-                "evaluation_stage": _resolve_eval_kind_hint(args),
-                "fold": None if args.final_test else int(args.fold),
-            },
+    # Fast fingerprint check before RDKit extraction when already completed
+    # (skipped for J1 so resume also validates gate and target-transform hashes).
+    if float(getattr(args, "jepa_aux_weight", 0.0)) == 0.0:
+        fp_early = config_fingerprint(
+            _build_fingerprint_payload(
+                args,
+                model_cfg,
+                {
+                    "evaluation_stage": _resolve_eval_kind_hint(args),
+                    "fold": None if args.final_test else int(args.fold),
+                },
+            )
         )
-    )
-    cached_summary = _check_completed_resume(args, out_dir, fp_early, logger)
-    if cached_summary is not None:
-        return cached_summary
+        cached_summary = _check_completed_resume(args, out_dir, fp_early, logger)
+        if cached_summary is not None:
+            return cached_summary
 
     diff_loss_weight = _validate_difference_loss_weight(args)
     data_pack = prepare_chemical_fusion_datasets(args, model_cfg)
@@ -1378,7 +1463,6 @@ def run_experiment(args) -> Dict[str, Any]:
     split_meta = data_pack["split_meta"]
     coverage = data_pack["coverage"]
     feat_sec = float(data_pack["feature_extraction_sec"])
-    fp = config_fingerprint(_build_fingerprint_payload(args, model_cfg, split_meta))
 
     set_seed(int(args.seed))
     device = _resolve_device(args.device)
@@ -1387,11 +1471,18 @@ def run_experiment(args) -> Dict[str, Any]:
         torch.empty(1, device=device)
         torch.cuda.reset_peak_memory_stats(device)
 
+    jepa_ctx = build_jepa_runtime_context(args, train_ds, eval_ds, model_cfg.emb_dim, device)
+    fp = config_fingerprint(_build_fingerprint_payload(args, model_cfg, split_meta, jepa_ctx=jepa_ctx))
+    cached_summary = _check_completed_resume(args, out_dir, fp, logger)
+    if cached_summary is not None:
+        return cached_summary
+
     pair_index, pair_tables = _build_train_pair_tables(
         args, train_ds, eval_ds, device, diff_loss_weight
     )
 
     net = ChemicalFusionG16Model(model_cfg).to(device)
+    shared_init_hash = hash_state_dict(net.state_dict())
     n_params = sum(p.numel() for p in net.parameters() if p.requires_grad)
 
     # Target scaling fit STRICTLY on optimization training rows.
@@ -1422,9 +1513,12 @@ def run_experiment(args) -> Dict[str, Any]:
     )
 
     loss_fn = torch.nn.MSELoss()
-    optimizer = Adam(
-        net.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay)
+    opt_params = (
+        [{"params": list(net.parameters())}, {"params": list(jepa_ctx.head.parameters())}]
+        if jepa_ctx.enabled
+        else net.parameters()
     )
+    optimizer = Adam(opt_params, lr=float(args.lr), weight_decay=float(args.weight_decay))
     scheduler = torch.optim.lr_scheduler.MultiStepLR(
         optimizer,
         milestones=[int(m) for m in args.lr_milestones],
@@ -1441,6 +1535,9 @@ def run_experiment(args) -> Dict[str, Any]:
         "feature_config": feature_cfg_dict,
         "descriptor_scalers": scalers_dict,
         "trainable_parameters": n_params,
+        "shared_init_hash": shared_init_hash,
+        "jepa_auxiliary": jepa_ctx.fingerprint_fields(),
+        "jepa_aux_parameters": int(jepa_ctx.aux_param_count),
         "training": {
             "epochs": int(args.epochs),
             "batch_size": int(args.batch_size),
@@ -1468,11 +1565,11 @@ def run_experiment(args) -> Dict[str, Any]:
     _atomic_json_dump(os.path.join(out_dir, "chemical_feature_coverage.json"), coverage)
 
     last_state_path = os.path.join(out_dir, "last_state.pt")
-    start_ep, history_rows, coeff_rows, prev_sec = _maybe_restore_last_state(
-        args, last_state_path, net, optimizer, scheduler, loader_gen, scalers_dict, fp, logger
+    start_ep, history_rows, coeff_rows, prev_sec, ep0_hash = _maybe_restore_last_state(
+        args, last_state_path, net, optimizer, scheduler, loader_gen, scalers_dict, fp, logger, jepa_ctx=jepa_ctx
     )
     logger.info(
-        "Starting %s | dataset=%s split=%s stage=%s seed=%d params=%d device=%s start_ep=%d",
+        "Starting %s | dataset=%s split=%s stage=%s seed=%d params=%d device=%s start_ep=%d jepa=%s",
         args.experiment_id,
         args.dataset,
         args.split_name,
@@ -1481,9 +1578,10 @@ def run_experiment(args) -> Dict[str, Any]:
         n_params,
         device,
         start_ep,
+        jepa_ctx.enabled,
     )
 
-    train_sec = _train_loop(
+    train_sec, ep0_hash = _train_loop(
         args,
         net,
         train_loader,
@@ -1507,8 +1605,12 @@ def run_experiment(args) -> Dict[str, Any]:
         prev_sec,
         diff_loss_weight=diff_loss_weight,
         pair_tables=pair_tables,
+        jepa_ctx=jepa_ctx,
+        first_epoch_row_order_hash=ep0_hash,
     )
 
+    model_extra = {"difference_loss_weight": diff_loss_weight}
+    model_extra.update(_jepa_ckpt_extra(jepa_ctx, ep0_hash))
     _save_checkpoint(
         os.path.join(out_dir, "model.pt"),
         net,
@@ -1522,7 +1624,7 @@ def run_experiment(args) -> Dict[str, Any]:
         fp=fp,
         seed=int(args.seed),
         provenance=provenance,
-        extra={"difference_loss_weight": diff_loss_weight},
+        extra=model_extra,
     )
 
     det_res, mc_preds, mc_metrics, eval_sec = _run_final_evaluation(
@@ -1553,6 +1655,9 @@ def run_experiment(args) -> Dict[str, Any]:
         history_rows,
         coeff_rows,
         coverage,
+        jepa_ctx=jepa_ctx,
+        shared_init_hash=shared_init_hash,
+        first_epoch_row_order_hash=ep0_hash,
     )
     logger.info(
         "Done %s | R2=%s (det=%s) MAE=%.4f RMSE=%.4f train=%.1fs",
@@ -1621,6 +1726,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Optional R05 auxiliary matched-additive difference MSE loss weight (default 0.0).",
     )
+    parser.add_argument("--jepa-aux-weight", type=float, default=0.0)
+    parser.add_argument("--jepa-var-weight", type=float, default=JEPA_VAR_WEIGHT)
+    parser.add_argument("--jepa-var-floor", type=float, default=JEPA_VAR_FLOOR)
+    parser.add_argument("--jepa-var-eps", type=float, default=JEPA_VAR_EPS)
+    parser.add_argument("--jepa-target-dir", type=str, default=None)
+    parser.add_argument("--jepa-gate-path", type=str, default=None)
+    parser.add_argument("--jepa-expected-commit", type=str, default=None)
+    parser.add_argument("--jepa-arm-label", type=str, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--log-every", type=int, default=10)

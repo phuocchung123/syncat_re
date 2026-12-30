@@ -42,6 +42,14 @@ from chemical_fusion_model import (
     EXPERIMENT_CONFIGS,
     build_experiment_config,
 )
+from d1_isoxazole_hydrogens import (
+    D1_DESCRIPTOR_NAMES,
+    D1IsoxazoleHExtractor,
+    d1_schema_hash,
+    extract_d1_for_dataset,
+    resolve_d1_routing,
+    scan_dataset_has_isoxazole,
+)
 from jepa_auxiliary import (
     JEPA_VAR_EPS,
     JEPA_VAR_FLOOR,
@@ -95,6 +103,8 @@ class ChemicalFusionSubsetDataset(Dataset):
         r_mol_idx: np.ndarray,
         p_mol_idx: np.ndarray,
         reaction_ids: Sequence[int],
+        d1_slot_idx: Optional[np.ndarray] = None,
+        d1_flags: Optional[np.ndarray] = None,
     ) -> None:
         self.base = base_dataset
         self.indices = [int(i) for i in indices]
@@ -106,8 +116,18 @@ class ChemicalFusionSubsetDataset(Dataset):
         self.r_mol_idx = np.asarray(r_mol_idx, dtype=np.int32)
         self.p_mol_idx = np.asarray(p_mol_idx, dtype=np.int32)
         self.reaction_ids = [int(rid) for rid in reaction_ids]
+        self.d1_slot_idx = None if d1_slot_idx is None else np.asarray(d1_slot_idx, dtype=np.int64)
+        self.d1_flags = None if d1_flags is None else np.asarray(d1_flags, dtype=np.float32)
         self.y = np.asarray([base_dataset.y[i] for i in self.indices], dtype=float)
         self.rsmi = [base_dataset.rsmi[i] for i in self.indices]
+
+        if (self.d1_slot_idx is None) != (self.d1_flags is None):
+            raise ValueError("d1_slot_idx and d1_flags must both be set or both be None")
+        if self.d1_slot_idx is not None:
+            if self.d1_slot_idx.shape != (len(self.indices),):
+                raise ValueError("d1_slot_idx shape mismatch: %s" % (self.d1_slot_idx.shape,))
+            if self.d1_flags.shape != (len(self.indices), 3):
+                raise ValueError("d1_flags shape mismatch: %s" % (self.d1_flags.shape,))
 
         if self.r_mol_idx.shape != (len(self.indices), self.rmol_max_cnt):
             raise ValueError(
@@ -133,7 +153,7 @@ class ChemicalFusionSubsetDataset(Dataset):
         p_dummy = base_item[-3]
         label = float(base_item[-2])
         rsmi = base_item[-1]
-        return (
+        item_tuple = (
             rmols,
             pmols,
             r_dummy,
@@ -144,6 +164,9 @@ class ChemicalFusionSubsetDataset(Dataset):
             rsmi,
             self.reaction_ids[idx],
         )
+        if self.d1_slot_idx is not None and self.d1_flags is not None:
+            return item_tuple + (int(self.d1_slot_idx[idx]), self.d1_flags[idx])
+        return item_tuple
 
 
 def make_collate_fn(table: MoleculeFeatureTable):
@@ -164,7 +187,7 @@ def make_collate_fn(table: MoleculeFeatureTable):
             dtype = torch.bool if key.endswith("_valid") else torch.float32
             chem_tensors[key] = torch.as_tensor(arr, dtype=dtype)
         labels = torch.tensor([s[6] for s in samples], dtype=torch.float32)
-        return {
+        out: Dict[str, Any] = {
             "rmols": rmols,
             "pmols": pmols,
             "r_mask": r_mask,
@@ -174,13 +197,17 @@ def make_collate_fn(table: MoleculeFeatureTable):
             "rsmis": [s[7] for s in samples],
             "reaction_ids": [s[8] for s in samples],
         }
+        if len(samples[0]) > 9:
+            out["d1_slot_idx"] = torch.tensor([s[9] for s in samples], dtype=torch.long)
+            out["d1_flags"] = torch.as_tensor(np.asarray([s[10] for s in samples], dtype=np.float32))
+        return out
 
     return _collate
 
 
 def _batch_to_device(batch: Dict[str, Any], device: torch.device) -> Dict[str, Any]:
     chem_dev = {k: v.to(device, non_blocking=True) for k, v in batch["chem_features"].items()}
-    return {
+    out: Dict[str, Any] = {
         "rmols": [g.to(device, non_blocking=True) for g in batch["rmols"]],
         "pmols": [g.to(device, non_blocking=True) for g in batch["pmols"]],
         "r_mask": batch["r_mask"].to(device, non_blocking=True),
@@ -190,6 +217,10 @@ def _batch_to_device(batch: Dict[str, Any], device: torch.device) -> Dict[str, A
         "rsmis": batch["rsmis"],
         "reaction_ids": batch["reaction_ids"],
     }
+    if "d1_slot_idx" in batch:
+        out["d1_slot_idx"] = batch["d1_slot_idx"].to(device, non_blocking=True)
+        out["d1_flags"] = batch["d1_flags"].to(device, non_blocking=True)
+    return out
 
 
 def _extract_side_masks(dataset, indices: Sequence[int]) -> Tuple[np.ndarray, np.ndarray]:
@@ -427,6 +458,10 @@ def prepare_chemical_fusion_datasets(args, model_cfg: ChemicalFusionConfig) -> D
     feat_pack = _extract_split_features(
         args, pool, eval_base, train_indices, eval_indices, model_cfg
     )
+    d1_meta = _attach_d1_features(
+        args, pool, eval_base, train_indices, eval_indices,
+        feat_pack["train_ds"], feat_pack["eval_ds"],
+    )
     split_meta = {
         "dataset": args.dataset,
         "split_name": args.split_name,
@@ -446,15 +481,90 @@ def prepare_chemical_fusion_datasets(args, model_cfg: ChemicalFusionConfig) -> D
         "zero_shared_additives_verified": bool(is_bh_ood),
         "fold_additives": split_pack["fold_additives"],
         "smoke": bool(getattr(args, "smoke", False)),
+        "d1_meta": d1_meta,
     }
     feat_pack["split_meta"] = split_meta
+    feat_pack["d1_meta"] = d1_meta
     return feat_pack
+
+
+def _resolve_d1_state(args) -> Dict[str, Any]:
+    d1_req = bool(getattr(args, "d1_isoxazole_h", False))
+    routing = resolve_d1_routing(args.dataset, d1_req)
+    req_override = str(getattr(args, "d1_requested_arm", "") or "").strip().upper()
+    if req_override:
+        if req_override not in ("M0", "D1"):
+            raise ValueError("--d1-requested-arm must be M0 or D1, got %r" % (req_override,))
+        if (req_override == "D1") != d1_req:
+            raise ValueError("--d1-requested-arm=%s conflicts with --d1-isoxazole-h=%s" % (req_override, d1_req))
+        routing["requested_arm"] = req_override
+    return routing
+
+
+def _attach_d1_features(
+    args,
+    pool,
+    eval_base,
+    train_indices: Sequence[int],
+    eval_indices: Sequence[int],
+    train_ds: ChemicalFusionSubsetDataset,
+    eval_ds: ChemicalFusionSubsetDataset,
+) -> Dict[str, Any]:
+    routing = _resolve_d1_state(args)
+    if not bool(getattr(args, "d1_isoxazole_h", False)):
+        return {
+            **routing,
+            "d1_descriptor_order": [],
+            "d1_schema_hash": "",
+            "train_coverage_ratio": None,
+            "eval_coverage_ratio": None,
+        }
+    if not routing["d1_active"]:
+        tr_scan = scan_dataset_has_isoxazole([pool.rsmi[i] for i in train_indices])
+        ev_scan = scan_dataset_has_isoxazole([eval_base.rsmi[i] for i in eval_indices])
+        if tr_scan["has_isoxazole"] or ev_scan["has_isoxazole"]:
+            raise RuntimeError(
+                "Suzuki bypass check failed: unexpected aromatic isoxazole found (train=%s, eval=%s)"
+                % (tr_scan["isoxazole_matching_tokens"], ev_scan["isoxazole_matching_tokens"])
+            )
+        return {
+            **routing,
+            "d1_descriptor_order": [],
+            "d1_schema_hash": d1_schema_hash(),
+            "suzuki_scan_train": tr_scan,
+            "suzuki_scan_eval": ev_scan,
+            "train_coverage_ratio": 0.0,
+            "eval_coverage_ratio": 0.0,
+        }
+    ext = D1IsoxazoleHExtractor()
+    tr_d1 = extract_d1_for_dataset(pool, train_indices, extractor=ext, verify_graph_h=True)
+    ev_d1 = extract_d1_for_dataset(eval_base, eval_indices, extractor=ext, verify_graph_h=True)
+    train_ds.d1_slot_idx = tr_d1["slot_idx"]
+    train_ds.d1_flags = tr_d1["flags"]
+    eval_ds.d1_slot_idx = ev_d1["slot_idx"]
+    eval_ds.d1_flags = ev_d1["flags"]
+    return {
+        **routing,
+        "d1_descriptor_order": list(D1_DESCRIPTOR_NAMES),
+        "d1_schema_hash": tr_d1["schema_hash"],
+        "train_coverage_ratio": tr_d1["coverage_ratio"],
+        "eval_coverage_ratio": ev_d1["coverage_ratio"],
+        "train_n_unique_additives": tr_d1["n_unique_additives"],
+        "eval_n_unique_additives": ev_d1["n_unique_additives"],
+        "train_n_graph_h_verified_unique": tr_d1["n_graph_h_verified_unique"],
+        "eval_n_graph_h_verified_unique": ev_d1["n_graph_h_verified_unique"],
+        "train_additive_rows": tr_d1["additive_rows"],
+        "eval_additive_rows": ev_d1["additive_rows"],
+    }
 
 
 def build_model_config_from_args(
     args, node_dim: int, edge_dim: int
 ) -> ChemicalFusionConfig:
     """Build validated ``ChemicalFusionConfig`` for one of ``M0``-``M7``."""
+    routing = _resolve_d1_state(args)
+    if routing["d1_active"] and str(args.experiment_id).strip().upper() != "M0":
+        raise ValueError("D1 requires base architecture M0 (got %r)" % (args.experiment_id,))
     return build_experiment_config(
         args.experiment_id,
         node_in_feats=int(node_dim),
@@ -473,6 +583,7 @@ def build_model_config_from_args(
         electronic_include_mask=not bool(getattr(args, "no_descriptor_mask", False)),
         fusion_init_alpha=float(args.fusion_init_alpha),
         fusion_dropout=float(args.fusion_dropout),
+        use_d1_isoxazole_h=bool(routing["d1_active"]),
     )
 
 
@@ -704,6 +815,31 @@ def _summarize_epoch_aux_stats(
     }
 
 
+def _forward_model_batch(
+    net: ChemicalFusionG16Model,
+    batch: Dict[str, Any],
+    return_diagnostics: bool = False,
+    additive_slot_idx: Optional[torch.Tensor] = None,
+    return_additive_embedding: bool = False,
+):
+    d1_kwargs: Dict[str, Any] = {}
+    if net.d1_proj is not None:
+        d1_kwargs["d1_flags"] = batch["d1_flags"]
+        d1_kwargs["additive_slot_idx"] = batch["d1_slot_idx"]
+    elif additive_slot_idx is not None:
+        d1_kwargs["additive_slot_idx"] = additive_slot_idx
+    return net(
+        batch["rmols"],
+        batch["pmols"],
+        batch["r_mask"],
+        batch["p_mask"],
+        chem_features=batch["chem_features"],
+        return_diagnostics=return_diagnostics,
+        return_additive_embedding=return_additive_embedding,
+        **d1_kwargs,
+    )
+
+
 def _train_one_epoch(
     net: ChemicalFusionG16Model,
     loader: DataLoader,
@@ -728,6 +864,7 @@ def _train_one_epoch(
     ep_rids_seen: List[int] = []
     labels_all: List[float] = []
     preds_all: List[float] = []
+    d1_grad_ep0: Optional[float] = None
     jepa_on = jepa_ctx is not None and jepa_ctx.enabled
 
     for b_idx, raw_batch in enumerate(loader):
@@ -737,15 +874,9 @@ def _train_one_epoch(
         target_scaled = (batch["labels"] - y_mean) / y_std
         if jepa_on:
             slots = lookup_batch_additive_slots(jepa_ctx, batch["reaction_ids"], device)
-            pred, add_emb = net(
-                batch["rmols"],
-                batch["pmols"],
-                batch["r_mask"],
-                batch["p_mask"],
-                chem_features=batch["chem_features"],
-                return_diagnostics=False,
-                additive_slot_idx=slots,
-                return_additive_embedding=True,
+            pred, add_emb = _forward_model_batch(
+                net, batch, return_diagnostics=False,
+                additive_slot_idx=slots, return_additive_embedding=True,
             )
             loss, mse_v, diff_v, wdiff_v, n_pairs = _compute_batch_loss_and_pairs(
                 pred, target_scaled, loss_fn, batch["reaction_ids"],
@@ -757,20 +888,15 @@ def _train_one_epoch(
             )
             jepa_buckets.append(j_stats)
         else:
-            pred = net(
-                batch["rmols"],
-                batch["pmols"],
-                batch["r_mask"],
-                batch["p_mask"],
-                chem_features=batch["chem_features"],
-                return_diagnostics=False,
-            )
+            pred = _forward_model_batch(net, batch, return_diagnostics=False)
             loss, mse_v, diff_v, wdiff_v, n_pairs = _compute_batch_loss_and_pairs(
                 pred, target_scaled, loss_fn, batch["reaction_ids"],
                 diff_loss_weight, pair_tables, unique_pairs_epoch,
             )
         optimizer.zero_grad()
         loss.backward()
+        if record_row_order and b_idx == 0 and net.d1_proj is not None and net.d1_proj.weight.grad is not None:
+            d1_grad_ep0 = float(net.d1_proj.weight.grad.detach().norm().item())
         optimizer.step()
 
         losses.append(float(loss.detach().item()))
@@ -789,6 +915,10 @@ def _train_one_epoch(
     )
     if jepa_on:
         aux_stats.update(summarize_jepa_epoch(jepa_buckets, aux_stats["train_mse_loss"], jepa_ctx))
+    if d1_grad_ep0 is not None:
+        aux_stats["d1_proj_grad_norm_ep0"] = d1_grad_ep0
+    if net.d1_proj is not None:
+        aux_stats["d1_proj_weight_norm"] = float(net.d1_proj.weight.detach().norm().item())
     if record_row_order:
         aux_stats["first_epoch_row_order_hash"] = hash_row_order(ep_rids_seen)
     return float(np.mean(losses)), metrics, aux_stats
@@ -828,28 +958,14 @@ def _evaluate_deterministic(
         for raw_batch in loader:
             batch = _batch_to_device(raw_batch, device)
             if collect_diagnostics:
-                pred, diag = net(
-                    batch["rmols"],
-                    batch["pmols"],
-                    batch["r_mask"],
-                    batch["p_mask"],
-                    chem_features=batch["chem_features"],
-                    return_diagnostics=True,
-                )
+                pred, diag = _forward_model_batch(net, batch, return_diagnostics=True)
                 for side in ("reactant_fusion", "product_fusion"):
                     for bname in (diag.get(side) or {}):
                         diag_buckets.setdefault((side, bname), [])
                         diag_buckets.setdefault((side + "_agg", bname), [])
                     _accumulate_fusion_diag(diag, side, diag_buckets)
             else:
-                pred = net(
-                    batch["rmols"],
-                    batch["pmols"],
-                    batch["r_mask"],
-                    batch["p_mask"],
-                    chem_features=batch["chem_features"],
-                    return_diagnostics=False,
-                )
+                pred = _forward_model_batch(net, batch, return_diagnostics=False)
             if loss_fn is not None:
                 scaled_y = (batch["labels"] - y_mean) / y_std
                 losses.append(float(loss_fn(pred, scaled_y).item()))
@@ -903,14 +1019,7 @@ def _evaluate_mc_dropout(
             for raw_batch in loader:
                 batch = _batch_to_device(raw_batch, device)
                 stack = [
-                    net(
-                        batch["rmols"],
-                        batch["pmols"],
-                        batch["r_mask"],
-                        batch["p_mask"],
-                        chem_features=batch["chem_features"],
-                        return_diagnostics=False,
-                    )
+                    _forward_model_batch(net, batch, return_diagnostics=False)
                     for _ in range(passes)
                 ]
                 mean_pred = torch.stack(stack, dim=0).mean(dim=0)
@@ -1215,8 +1324,13 @@ def _write_run_artifacts(
     jepa_ctx: Optional[JEPARuntimeContext] = None,
     shared_init_hash: str = "",
     first_epoch_row_order_hash: str = "",
+    shared_weights_hash: str = "",
+    d1_param_count: int = 0,
+    d1_proj_grad_norm_ep0: Optional[float] = None,
+    d1_proj_weight_norm_last: float = 0.0,
 ) -> Dict[str, Any]:
     eval_kind = split_meta["evaluation_stage"]
+    d1_meta = split_meta.get("d1_meta") or {}
     pred_df = pd.DataFrame(
         {
             "reaction_id": det_res["reaction_ids"],
@@ -1321,7 +1435,17 @@ def _write_run_artifacts(
         "train_morgan_cov": (cov_tr.get("morgan") or {}).get("molecule_coverage_ratio"),
         "eval_morgan_cov": (cov_ev.get("morgan") or {}).get("molecule_coverage_ratio"),
         "shared_init_hash": shared_init_hash,
+        "shared_weights_hash": shared_weights_hash,
         "first_epoch_row_order_hash": first_epoch_row_order_hash,
+        "requested_arm": d1_meta.get("requested_arm", args.experiment_id),
+        "effective_arm": d1_meta.get("effective_arm", args.experiment_id),
+        "d1_active": bool(d1_meta.get("d1_active", False)),
+        "d1_descriptor_order": d1_meta.get("d1_descriptor_order", []),
+        "d1_schema_hash": d1_meta.get("d1_schema_hash", ""),
+        "d1_param_count": int(d1_param_count),
+        "d1_proj_grad_norm_ep0": d1_proj_grad_norm_ep0,
+        "d1_proj_weight_norm_last": float(d1_proj_weight_norm_last),
+        "d1_proj_updated": bool(d1_proj_weight_norm_last > 0.0),
         "jepa_enabled": bool(jepa_ctx.enabled) if jepa_ctx is not None else False,
         "jepa_aux_weight": float(jepa_ctx.weight) if jepa_ctx is not None else 0.0,
         "jepa_aux_parameters": int(jepa_ctx.aux_param_count) if jepa_ctx is not None else 0,
@@ -1371,6 +1495,13 @@ def _build_fingerprint_payload(
         payload["arm_label"] = str(getattr(args, "jepa_arm_label", "") or "")
         payload["jepa_enabled"] = float(getattr(args, "jepa_aux_weight", 0.0)) > 0.0
         payload["jepa_aux_weight"] = float(getattr(args, "jepa_aux_weight", 0.0))
+    if getattr(args, "d1_isoxazole_h", False) or getattr(args, "d1_requested_arm", ""):
+        routing = _resolve_d1_state(args)
+        payload["requested_arm"] = routing["requested_arm"]
+        payload["effective_arm"] = routing["effective_arm"]
+        payload["d1_active"] = bool(routing["d1_active"])
+        payload["d1_descriptor_order"] = list(D1_DESCRIPTOR_NAMES) if routing["d1_active"] else []
+        payload["d1_schema_hash"] = d1_schema_hash()
     return payload
 
 
@@ -1441,7 +1572,11 @@ def run_experiment(args) -> Dict[str, Any]:
 
     # Fast fingerprint check before RDKit extraction when already completed
     # (skipped for J1 so resume also validates gate and target-transform hashes).
-    if float(getattr(args, "jepa_aux_weight", 0.0)) == 0.0:
+    if (
+        float(getattr(args, "jepa_aux_weight", 0.0)) == 0.0
+        and not getattr(args, "d1_isoxazole_h", False)
+        and not getattr(args, "d1_requested_arm", "")
+    ):
         fp_early = config_fingerprint(
             _build_fingerprint_payload(
                 args,
@@ -1483,6 +1618,8 @@ def run_experiment(args) -> Dict[str, Any]:
 
     net = ChemicalFusionG16Model(model_cfg).to(device)
     shared_init_hash = hash_state_dict(net.state_dict())
+    shared_weights_hash = hash_state_dict(net.shared_state_dict())
+    d1_param_count = net.d1_parameter_count()
     n_params = sum(p.numel() for p in net.parameters() if p.requires_grad)
 
     # Target scaling fit STRICTLY on optimization training rows.
@@ -1536,6 +1673,9 @@ def run_experiment(args) -> Dict[str, Any]:
         "descriptor_scalers": scalers_dict,
         "trainable_parameters": n_params,
         "shared_init_hash": shared_init_hash,
+        "shared_weights_hash": shared_weights_hash,
+        "d1_meta": split_meta.get("d1_meta", {}),
+        "d1_param_count": int(d1_param_count),
         "jepa_auxiliary": jepa_ctx.fingerprint_fields(),
         "jepa_aux_parameters": int(jepa_ctx.aux_param_count),
         "training": {
@@ -1564,18 +1704,20 @@ def run_experiment(args) -> Dict[str, Any]:
     _atomic_json_dump(os.path.join(out_dir, "split_metadata.json"), split_meta)
     _atomic_json_dump(os.path.join(out_dir, "chemical_feature_coverage.json"), coverage)
 
-    last_state_path = os.path.join(out_dir, "last_state.pt")
+    custom_lsp = getattr(args, "last_state_path", None)
+    last_state_path = os.path.abspath(custom_lsp) if custom_lsp else os.path.join(out_dir, "last_state.pt")
     start_ep, history_rows, coeff_rows, prev_sec, ep0_hash = _maybe_restore_last_state(
         args, last_state_path, net, optimizer, scheduler, loader_gen, scalers_dict, fp, logger, jepa_ctx=jepa_ctx
     )
     logger.info(
-        "Starting %s | dataset=%s split=%s stage=%s seed=%d params=%d device=%s start_ep=%d jepa=%s",
+        "Starting %s | dataset=%s split=%s stage=%s seed=%d params=%d d1_params=%d device=%s start_ep=%d jepa=%s",
         args.experiment_id,
         args.dataset,
         args.split_name,
         split_meta["evaluation_stage"],
         int(args.seed),
         n_params,
+        d1_param_count,
         device,
         start_ep,
         jepa_ctx.enabled,
@@ -1611,21 +1753,29 @@ def run_experiment(args) -> Dict[str, Any]:
 
     model_extra = {"difference_loss_weight": diff_loss_weight}
     model_extra.update(_jepa_ckpt_extra(jepa_ctx, ep0_hash))
-    _save_checkpoint(
-        os.path.join(out_dir, "model.pt"),
-        net,
-        optimizer,
-        scheduler,
-        epochs_completed=int(args.epochs),
-        y_mean=y_mean,
-        y_std=y_std,
-        scalers=scalers_dict,
-        feature_config=feature_cfg_dict,
-        fp=fp,
-        seed=int(args.seed),
-        provenance=provenance,
-        extra=model_extra,
-    )
+    if not bool(getattr(args, "skip_save_final_model", False)):
+        _save_checkpoint(
+            os.path.join(out_dir, "model.pt"),
+            net,
+            optimizer,
+            scheduler,
+            epochs_completed=int(args.epochs),
+            y_mean=y_mean,
+            y_std=y_std,
+            scalers=scalers_dict,
+            feature_config=feature_cfg_dict,
+            fp=fp,
+            seed=int(args.seed),
+            provenance=provenance,
+            extra=model_extra,
+        )
+
+    d1_grad_ep0 = None
+    for hrow in history_rows:
+        if hrow.get("d1_proj_grad_norm_ep0") is not None:
+            d1_grad_ep0 = float(hrow["d1_proj_grad_norm_ep0"])
+            break
+    d1_w_norm_last = float(net.d1_proj.weight.detach().norm().item()) if net.d1_proj is not None else 0.0
 
     det_res, mc_preds, mc_metrics, eval_sec = _run_final_evaluation(
         args, net, eval_loader, device, loss_fn, y_mean, y_std, y_max,
@@ -1658,7 +1808,13 @@ def run_experiment(args) -> Dict[str, Any]:
         jepa_ctx=jepa_ctx,
         shared_init_hash=shared_init_hash,
         first_epoch_row_order_hash=ep0_hash,
+        shared_weights_hash=shared_weights_hash,
+        d1_param_count=d1_param_count,
+        d1_proj_grad_norm_ep0=d1_grad_ep0,
+        d1_proj_weight_norm_last=d1_w_norm_last,
     )
+    if bool(getattr(args, "delete_last_state_on_complete", False)) and os.path.isfile(last_state_path):
+        os.unlink(last_state_path)
     logger.info(
         "Done %s | R2=%s (det=%s) MAE=%.4f RMSE=%.4f train=%.1fs",
         args.experiment_id,
@@ -1734,6 +1890,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jepa-gate-path", type=str, default=None)
     parser.add_argument("--jepa-expected-commit", type=str, default=None)
     parser.add_argument("--jepa-arm-label", type=str, default=None)
+    parser.add_argument("--d1-isoxazole-h", action="store_true")
+    parser.add_argument("--d1-requested-arm", type=str, default="")
+    parser.add_argument("--last-state-path", type=str, default=None)
+    parser.add_argument("--skip-save-final-model", action="store_true")
+    parser.add_argument("--delete-last-state-on-complete", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--log-every", type=int, default=10)

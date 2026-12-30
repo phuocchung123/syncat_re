@@ -79,10 +79,15 @@ class ChemicalFusionConfig:
     electronic_include_mask: bool = True
     fusion_init_alpha: float = 0.01
     fusion_dropout: float = 0.1
+    use_d1_isoxazole_h: bool = False
 
     @property
     def fusion_enabled(self) -> bool:
         return bool(self.use_morgan or self.use_physchem or self.use_electronic)
+
+    @property
+    def d1_enabled(self) -> bool:
+        return bool(self.use_d1_isoxazole_h)
 
     def validate(self) -> None:
         if self.encoder not in ENCODERS:
@@ -116,6 +121,10 @@ class ChemicalFusionConfig:
             raise ValueError("physchem_raw_dim and physchem_hidden must be >= 1")
         if int(self.electronic_raw_dim) < 1 or int(self.electronic_hidden) < 1:
             raise ValueError("electronic_raw_dim and electronic_hidden must be >= 1")
+        if self.use_d1_isoxazole_h and self.fusion_enabled:
+            raise ValueError(
+                "D1 isoxazole H residual cannot be combined with global chemical fusion branches"
+            )
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -238,6 +247,26 @@ class ChemicalFusionG16Model(nn.Module):
             nn.Linear(config.emb_dim, 1),
         )
 
+        # Optional D1 residual: zero-initialized Linear(3, hidden, bias=False)
+        # constructed LAST under preserved RNG state so shared weights and
+        # random stream match M0 identically.
+        if config.use_d1_isoxazole_h:
+            cpu_rng = torch.get_rng_state()
+            cuda_rng = (
+                torch.cuda.get_rng_state_all()
+                if torch.cuda.is_available() and torch.cuda.is_initialized()
+                else None
+            )
+            try:
+                self.d1_proj: Optional[nn.Linear] = nn.Linear(3, config.emb_dim, bias=False)
+                nn.init.zeros_(self.d1_proj.weight)
+            finally:
+                torch.set_rng_state(cpu_rng)
+                if cuda_rng is not None:
+                    torch.cuda.set_rng_state_all(cuda_rng)
+        else:
+            self.d1_proj = None
+
     @classmethod
     def from_config(cls, config_dict: Dict[str, Any]) -> "ChemicalFusionG16Model":
         if is_legacy_g16_config(config_dict):
@@ -280,15 +309,27 @@ class ChemicalFusionG16Model(nn.Module):
             self._verify_legacy_config(saved_config, allow_legacy_g16)
             return
         ignored_keys = {"drop_ratio", "fusion_dropout", "experiment_id", "fusion_init_alpha"}
-        mismatched = {
-            k: (saved_config.get(k), v)
-            for k, v in self.config.items()
-            if k not in ignored_keys and saved_config.get(k) != v
-        }
+        mismatched = {}
+        for k, v in self.config.items():
+            if k in ignored_keys:
+                continue
+            saved_v = saved_config.get(k, False) if k == "use_d1_isoxazole_h" else saved_config.get(k)
+            if saved_v != v:
+                mismatched[k] = (saved_v, v)
         if mismatched:
             raise RuntimeError(
                 "Checkpoint model_config mismatch (checkpoint vs current): %s" % (mismatched,)
             )
+
+    def d1_parameter_count(self) -> int:
+        """Return trainable parameter count of the optional D1 projection (0 for M0)."""
+        if self.d1_proj is None:
+            return 0
+        return sum(p.numel() for p in self.d1_proj.parameters() if p.requires_grad)
+
+    def shared_state_dict(self) -> Dict[str, torch.Tensor]:
+        """Return ``state_dict`` excluding ``d1_proj.*`` for M0/D1 init-parity checks."""
+        return {k: v for k, v in self.state_dict().items() if not k.startswith("d1_proj.")}
 
     def load_legacy_g16_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
         """Load weights strictly from a ``src/model.py`` G16 checkpoint into ``M0``."""
@@ -371,6 +412,50 @@ class ChemicalFusionG16Model(nn.Module):
             return {}
         return self.fusion.get_coefficients()
 
+    def _validate_additive_slot(
+        self, r_tokens: torch.Tensor, r_mask_b: torch.Tensor, additive_slot_idx: Optional[torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if additive_slot_idx is None:
+            raise ValueError(
+                "additive_slot_idx is required when return_additive_embedding=True or D1 is enabled"
+            )
+        bsz, n_slots, _ = r_tokens.shape
+        slot_t = additive_slot_idx.to(device=r_tokens.device, dtype=torch.long)
+        if slot_t.ndim != 1 or int(slot_t.shape[0]) != int(bsz):
+            raise ValueError("additive_slot_idx must be 1D matching batch size %d" % int(bsz))
+        if bool(torch.any((slot_t < 0) | (slot_t >= n_slots)).item()):
+            raise ValueError("additive_slot_idx out of bounds for %d reactant slots" % int(n_slots))
+        batch_arange = torch.arange(bsz, device=r_tokens.device)
+        if not bool(torch.all(r_mask_b[batch_arange, slot_t]).item()):
+            raise ValueError("additive_slot_idx points to a padded/masked reactant slot")
+        return batch_arange, slot_t
+
+    def _apply_d1_residual(
+        self,
+        r_tokens: torch.Tensor,
+        batch_arange: Optional[torch.Tensor],
+        slot_t: Optional[torch.Tensor],
+        d1_flags: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        if self.d1_proj is None:
+            if d1_flags is not None:
+                raise ValueError("d1_flags provided but D1 projection is disabled on this model")
+            return r_tokens
+        if d1_flags is None:
+            raise ValueError("d1_flags is required when D1 projection is enabled")
+        bsz = int(r_tokens.shape[0])
+        flags_t = d1_flags.to(device=r_tokens.device, dtype=r_tokens.dtype)
+        if flags_t.ndim != 2 or int(flags_t.shape[0]) != bsz or int(flags_t.shape[1]) != 3:
+            raise ValueError("d1_flags must have shape [%d, 3], got %s" % (bsz, tuple(flags_t.shape)))
+        if not bool(torch.all(torch.isfinite(flags_t)).item()):
+            raise ValueError("d1_flags contains non-finite values")
+        if not bool(torch.all((flags_t == 0.0) | (flags_t == 1.0)).item()):
+            raise ValueError("d1_flags must be strictly binary {0.0, 1.0}")
+        delta = self.d1_proj(flags_t)
+        d1_res = torch.zeros_like(r_tokens)
+        d1_res = d1_res.index_put((batch_arange, slot_t), delta)
+        return r_tokens + d1_res
+
     def forward(
         self,
         rmols: List[Any],
@@ -381,6 +466,7 @@ class ChemicalFusionG16Model(nn.Module):
         return_diagnostics: bool = False,
         additive_slot_idx: Optional[torch.Tensor] = None,
         return_additive_embedding: bool = False,
+        d1_flags: Optional[torch.Tensor] = None,
     ):
         """Run forward pass on per-slot PyG Batch lists, masks, and chemical features.
 
@@ -395,20 +481,13 @@ class ChemicalFusionG16Model(nn.Module):
         p_mask_b = p_mask.to(device=p_tokens.device, dtype=torch.bool)
 
         add_emb: Optional[torch.Tensor] = None
-        if return_additive_embedding:
-            if additive_slot_idx is None:
-                raise ValueError("additive_slot_idx is required when return_additive_embedding=True")
-            bsz, n_slots, _ = r_tokens.shape
-            slot_t = additive_slot_idx.to(device=r_tokens.device, dtype=torch.long)
-            if slot_t.ndim != 1 or int(slot_t.shape[0]) != int(bsz):
-                raise ValueError("additive_slot_idx must be 1D matching batch size %d" % int(bsz))
-            if bool(torch.any((slot_t < 0) | (slot_t >= n_slots)).item()):
-                raise ValueError("additive_slot_idx out of bounds for %d reactant slots" % int(n_slots))
-            batch_arange = torch.arange(bsz, device=r_tokens.device)
-            if not bool(torch.all(r_mask_b[batch_arange, slot_t]).item()):
-                raise ValueError("additive_slot_idx points to a padded/masked reactant slot")
-            # Live, undetached additive D-MPNN vector strictly BEFORE pair expansion.
-            add_emb = r_tokens[batch_arange, slot_t]
+        batch_arange: Optional[torch.Tensor] = None
+        slot_t: Optional[torch.Tensor] = None
+        if return_additive_embedding or self.d1_proj is not None:
+            batch_arange, slot_t = self._validate_additive_slot(r_tokens, r_mask_b, additive_slot_idx)
+            if return_additive_embedding:
+                add_emb = r_tokens[batch_arange, slot_t]
+        r_tokens = self._apply_d1_residual(r_tokens, batch_arange, slot_t, d1_flags)
 
         # Residual chemical fusion happens at the individual molecule level,
         # strictly BEFORE G16 constructs pairwise combination tokens.

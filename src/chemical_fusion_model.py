@@ -80,6 +80,7 @@ class ChemicalFusionConfig:
     fusion_init_alpha: float = 0.01
     fusion_dropout: float = 0.1
     use_d1_isoxazole_h: bool = False
+    use_d1_1_all_compounds: bool = False
 
     @property
     def fusion_enabled(self) -> bool:
@@ -89,42 +90,40 @@ class ChemicalFusionConfig:
     def d1_enabled(self) -> bool:
         return bool(self.use_d1_isoxazole_h)
 
-    def validate(self) -> None:
+    @property
+    def d1_1_enabled(self) -> bool:
+        return bool(self.use_d1_1_all_compounds)
+
+    def _validate_structure_fields(self) -> None:
         if self.encoder not in ENCODERS:
             raise ValueError("encoder must be one of %s, got %r" % (list(ENCODERS), self.encoder))
-        if int(self.num_layer) < 1:
-            raise ValueError("num_layer must be >= 1, got %r" % (self.num_layer,))
-        if int(self.emb_dim) < 1:
-            raise ValueError("emb_dim must be >= 1, got %r" % (self.emb_dim,))
-        if self.reaction_combine != "concat":
-            raise ValueError(
-                "ChemicalFusionG16Model preserves G16 concat reaction combine, got %r"
-                % (self.reaction_combine,)
-            )
-        if self.reactant_tokens != "comb":
-            raise ValueError(
-                "ChemicalFusionG16Model preserves G16 comb reactant tokens, got %r"
-                % (self.reactant_tokens,)
-            )
-        if self.reactant_pooling != "rn":
-            raise ValueError(
-                "ChemicalFusionG16Model preserves G16 rn pooling, got %r"
-                % (self.reactant_pooling,)
-            )
-        if self.head != "mlp":
-            raise ValueError(
-                "ChemicalFusionG16Model preserves G16 mlp head, got %r" % (self.head,)
-            )
-        if int(self.morgan_dim) < 1 or int(self.morgan_hidden) < 1:
-            raise ValueError("morgan_dim and morgan_hidden must be >= 1")
-        if int(self.physchem_raw_dim) < 1 or int(self.physchem_hidden) < 1:
-            raise ValueError("physchem_raw_dim and physchem_hidden must be >= 1")
-        if int(self.electronic_raw_dim) < 1 or int(self.electronic_hidden) < 1:
-            raise ValueError("electronic_raw_dim and electronic_hidden must be >= 1")
-        if self.use_d1_isoxazole_h and self.fusion_enabled:
-            raise ValueError(
-                "D1 isoxazole H residual cannot be combined with global chemical fusion branches"
-            )
+        if int(self.num_layer) < 1 or int(self.emb_dim) < 1:
+            raise ValueError("num_layer and emb_dim must be >= 1")
+        for attr, expected in (
+            ("reaction_combine", "concat"),
+            ("reactant_tokens", "comb"),
+            ("reactant_pooling", "rn"),
+            ("head", "mlp"),
+        ):
+            if getattr(self, attr) != expected:
+                raise ValueError(
+                    "ChemicalFusionG16Model preserves G16 %s=%r, got %r"
+                    % (attr, expected, getattr(self, attr))
+                )
+
+    def validate(self) -> None:
+        self._validate_structure_fields()
+        for attr in (
+            "morgan_dim", "morgan_hidden",
+            "physchem_raw_dim", "physchem_hidden",
+            "electronic_raw_dim", "electronic_hidden",
+        ):
+            if int(getattr(self, attr)) < 1:
+                raise ValueError("%s must be >= 1" % attr)
+        if self.use_d1_isoxazole_h and self.use_d1_1_all_compounds:
+            raise ValueError("D1 and D1_1 projections cannot both be enabled on the same model")
+        if self.fusion_enabled and (self.use_d1_isoxazole_h or self.use_d1_1_all_compounds):
+            raise ValueError("D1/D1_1 hydrogen residuals cannot be combined with global chemical fusion branches")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -247,10 +246,10 @@ class ChemicalFusionG16Model(nn.Module):
             nn.Linear(config.emb_dim, 1),
         )
 
-        # Optional D1 residual: zero-initialized Linear(3, hidden, bias=False)
+        # Optional D1 / D1_1 residual: zero-initialized Linear(3, hidden, bias=False)
         # constructed LAST under preserved RNG state so shared weights and
         # random stream match M0 identically.
-        if config.use_d1_isoxazole_h:
+        if config.use_d1_isoxazole_h or config.use_d1_1_all_compounds:
             cpu_rng = torch.get_rng_state()
             cuda_rng = (
                 torch.cuda.get_rng_state_all()
@@ -258,14 +257,17 @@ class ChemicalFusionG16Model(nn.Module):
                 else None
             )
             try:
-                self.d1_proj: Optional[nn.Linear] = nn.Linear(3, config.emb_dim, bias=False)
-                nn.init.zeros_(self.d1_proj.weight)
+                proj: nn.Linear = nn.Linear(3, config.emb_dim, bias=False)
+                nn.init.zeros_(proj.weight)
+                self.d1_proj: Optional[nn.Linear] = proj if config.use_d1_isoxazole_h else None
+                self.d1_1_proj: Optional[nn.Linear] = proj if config.use_d1_1_all_compounds else None
             finally:
                 torch.set_rng_state(cpu_rng)
                 if cuda_rng is not None:
                     torch.cuda.set_rng_state_all(cuda_rng)
         else:
             self.d1_proj = None
+            self.d1_1_proj = None
 
     @classmethod
     def from_config(cls, config_dict: Dict[str, Any]) -> "ChemicalFusionG16Model":
@@ -313,7 +315,11 @@ class ChemicalFusionG16Model(nn.Module):
         for k, v in self.config.items():
             if k in ignored_keys:
                 continue
-            saved_v = saved_config.get(k, False) if k == "use_d1_isoxazole_h" else saved_config.get(k)
+            saved_v = (
+                saved_config.get(k, False)
+                if k in ("use_d1_isoxazole_h", "use_d1_1_all_compounds")
+                else saved_config.get(k)
+            )
             if saved_v != v:
                 mismatched[k] = (saved_v, v)
         if mismatched:
@@ -327,9 +333,19 @@ class ChemicalFusionG16Model(nn.Module):
             return 0
         return sum(p.numel() for p in self.d1_proj.parameters() if p.requires_grad)
 
+    def d1_1_parameter_count(self) -> int:
+        """Return trainable parameter count of the optional D1_1 projection (0 for M0)."""
+        if self.d1_1_proj is None:
+            return 0
+        return sum(p.numel() for p in self.d1_1_proj.parameters() if p.requires_grad)
+
     def shared_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Return ``state_dict`` excluding ``d1_proj.*`` for M0/D1 init-parity checks."""
-        return {k: v for k, v in self.state_dict().items() if not k.startswith("d1_proj.")}
+        """Return ``state_dict`` excluding ``d1_proj.*`` and ``d1_1_proj.*`` for init parity."""
+        return {
+            k: v
+            for k, v in self.state_dict().items()
+            if not (k.startswith("d1_proj.") or k.startswith("d1_1_proj."))
+        }
 
     def load_legacy_g16_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
         """Load weights strictly from a ``src/model.py`` G16 checkpoint into ``M0``."""
@@ -488,6 +504,16 @@ class ChemicalFusionG16Model(nn.Module):
             if return_additive_embedding:
                 add_emb = r_tokens[batch_arange, slot_t]
         r_tokens = self._apply_d1_residual(r_tokens, batch_arange, slot_t, d1_flags)
+
+        if self.d1_1_proj is not None:
+            from d1_1_all_compounds import extract_side_hydrogen_counts
+
+            r_counts = extract_side_hydrogen_counts(rmols, r_mask_b, validate_real=True)
+            p_counts = extract_side_hydrogen_counts(pmols, p_mask_b, validate_real=True)
+            r_mask_f = r_mask_b.unsqueeze(-1).to(r_tokens.dtype)
+            p_mask_f = p_mask_b.unsqueeze(-1).to(p_tokens.dtype)
+            r_tokens = r_tokens + self.d1_1_proj(r_counts.to(r_tokens.dtype) * r_mask_f) * r_mask_f
+            p_tokens = p_tokens + self.d1_1_proj(p_counts.to(p_tokens.dtype) * p_mask_f) * p_mask_f
 
         # Residual chemical fusion happens at the individual molecule level,
         # strictly BEFORE G16 constructs pairwise combination tokens.

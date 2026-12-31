@@ -945,6 +945,8 @@ def run_preflight_audit(args, out_dir: str, provenance: Dict[str, Any]) -> Dict[
     raw_bytes = json.dumps(audit_payload, sort_keys=True, default=str).encode("utf-8")
     audit_payload["audit_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
     _atomic_json_dump(os.path.join(audit_dir, "d1_1_audit.json"), audit_payload)
+    if hasattr(os, "sync"):
+        os.sync()
     return audit_payload
 
 
@@ -985,6 +987,8 @@ def run_smoke_phase(args, out_dir: str, provenance: Dict[str, Any]) -> Dict[str,
         "summaries": summaries,
     }
     _atomic_json_dump(os.path.join(smoke_dir, "smoke_report.json"), report)
+    if hasattr(os, "sync"):
+        os.sync()
     return report
 
 
@@ -1005,6 +1009,8 @@ def _update_progress_manifest(
             "rows": rows,
         },
     )
+    if hasattr(os, "sync"):
+        os.sync()
 
 
 def run_final_phase(args, out_dir: str, provenance: Dict[str, Any]) -> Dict[str, Any]:
@@ -1204,6 +1210,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             expected_epochs=int(args.epochs),
         )
         build_file_manifest_and_zip(out_dir, args.zip_name)
+        if hasattr(os, "sync"):
+            os.sync()
 
 
 if __name__ == "__main__":
